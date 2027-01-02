@@ -9,11 +9,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 )
 
 // fakeEgressTable stands in for egress_route_table. A gateway installs only
@@ -30,21 +33,33 @@ func newFakeEgressTable(t *testing.T) *fakeEgressTable {
 	t.Helper()
 	f := &fakeEgressTable{usable: make(map[string]bool), entries: make(map[vrfRouteKey]string)}
 
-	prevAdd, prevDel, prevWatch := vrfRouteAdd, vrfRouteDel, watchMainRouteChanges
+	prevAdd, prevDel, prevWatch, prevPrune := vrfRouteAdd, vrfRouteDel, watchMainRouteChanges, vrfRoutePrune
 	t.Cleanup(func() {
-		vrfRouteAdd, vrfRouteDel, watchMainRouteChanges = prevAdd, prevDel, prevWatch
+		vrfRouteAdd, vrfRouteDel, watchMainRouteChanges, vrfRoutePrune = prevAdd, prevDel, prevWatch, prevPrune
 	})
 
-	vrfRouteAdd = func(prefix *net.IPNet, gw net.IP, tableID uint32) error {
+	// As RegisterECMP: a gateway that is not usable is left out, the entry
+	// is written toward the rest, and with none usable nothing is written.
+	vrfRouteAdd = func(prefix *net.IPNet, gws []net.IP, tableID uint32) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.adds++
-		if !f.usable[gw.String()] {
+		var installed []string
+		for _, gw := range gws {
+			if f.usable[gw.String()] {
+				installed = append(installed, gw.String())
+			}
+		}
+		if len(installed) == 0 {
 			return errors.New("no route to sid over an SRv6 uplink")
 		}
-		f.entries[vrfRouteKey{tableID: tableID, prefix: mustPrefixFromIPNet(t, prefix)}] = gw.String()
+		f.entries[vrfRouteKey{tableID: tableID, prefix: mustPrefixFromIPNet(t, prefix)}] = strings.Join(installed, ",")
+		if len(installed) < len(gws) {
+			return egressroutemap.ErrECMPPathsUnresolved
+		}
 		return nil
 	}
+	vrfRoutePrune = func() (int, error) { return 0, nil }
 	vrfRouteDel = func(prefix *net.IPNet, tableID uint32) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -81,6 +96,9 @@ var (
 	tenantSID   = net.ParseIP("fc00:0:a:42::")
 )
 
+// testOrigin names the single originator of a route in tests that have one.
+const testOrigin = "rd-a"
+
 // TestVRFRoutes_RetriesFailedInstall is the regression test for #676: a route
 // whose install failed while its uplink was unusable must be installed once
 // it is, with no new BGP event.
@@ -89,7 +107,7 @@ func TestVRFRoutes_RetriesFailedInstall(t *testing.T) {
 	var failing int
 	v := newVRFRoutes(func(n int) { failing = n })
 
-	v.install(tenantRoute, tenantSID)
+	v.install(tenantRoute, testOrigin, tenantSID)
 	if _, ok := f.entry(tenantRoute); ok {
 		t.Fatalf("route installed with no usable uplink")
 	}
@@ -126,8 +144,8 @@ func TestVRFRoutes_WithdrawStopsRetry(t *testing.T) {
 	var failing int
 	v := newVRFRoutes(func(n int) { failing = n })
 
-	v.install(tenantRoute, tenantSID)
-	if err := v.withdraw(tenantRoute); err != nil {
+	v.install(tenantRoute, testOrigin, tenantSID)
+	if err := v.withdraw(tenantRoute, testOrigin); err != nil {
 		t.Fatalf("withdraw: %v", err)
 	}
 	if failing != 0 {
@@ -148,8 +166,8 @@ func TestVRFRoutes_RetryUsesLatestGateway(t *testing.T) {
 	v := newVRFRoutes(nil)
 	otherSID := net.ParseIP("fc00:0:b:42::")
 
-	v.install(tenantRoute, tenantSID)
-	v.install(tenantRoute, otherSID)
+	v.install(tenantRoute, testOrigin, tenantSID)
+	v.install(tenantRoute, testOrigin, otherSID)
 	f.setUsable(tenantSID)
 	f.setUsable(otherSID)
 	v.retryPending()
@@ -166,9 +184,9 @@ func TestVRFRoutes_ForgetTable(t *testing.T) {
 	v := newVRFRoutes(func(n int) { failing = n })
 	otherVRF := vrfRouteKey{tableID: 43, prefix: tenantRoute.prefix}
 
-	v.install(tenantRoute, tenantSID)
-	v.install(otherVRF, tenantSID)
-	v.forgetTable(tenantRoute.tableID)
+	v.install(tenantRoute, testOrigin, tenantSID)
+	v.install(otherVRF, testOrigin, tenantSID)
+	v.forgetTable("", tenantRoute.tableID)
 	if failing != 1 {
 		t.Errorf("failing = %d after forgetting one of two VRFs, want 1", failing)
 	}
@@ -193,7 +211,7 @@ func TestVRFRoutes_RunRetriesOnRouteChange(t *testing.T) {
 	v := newVRFRoutes(nil)
 	v.retry = time.Hour
 	v.debounce = time.Millisecond
-	v.install(tenantRoute, tenantSID)
+	v.install(tenantRoute, testOrigin, tenantSID)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

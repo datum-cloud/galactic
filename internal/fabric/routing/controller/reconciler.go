@@ -11,6 +11,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -503,7 +504,46 @@ func (r *Reconciler) accept(
 		ActivationDependencyDigest: rev.Spec.ActivationDependencyDigest,
 		RenderedDigest:             rev.Spec.RenderedDigest,
 	}
+	var peers networkv1alpha1.BGPPeerList
+	if err := r.List(ctx, &peers, client.InNamespace(router.Namespace)); err != nil {
+		return fmt.Errorf("list BGPPeers: %w", err)
+	}
+	summarizePeers(router, peers.Items)
 	return r.patchStatus(ctx, before, router)
+}
+
+// Reasons of the router's Ready condition.
+const (
+	reasonPeersEstablished = "PeersEstablished"
+	reasonPeersNotUp       = "PeersNotEstablished"
+	reasonNotAccepted      = "NotAccepted"
+)
+
+// summarizePeers sets the router's peer counts and Ready condition from the
+// session state the node's agent wrote to the status of its peers. Ready is
+// true when the router is accepted and every peer is Established, and false
+// otherwise.
+func summarizePeers(router *networkv1alpha1.BGPRouter, peers []networkv1alpha1.BGPPeer) {
+	var total, established int32
+	for i := range peers {
+		if !peers[i].RefersToRouter(router) {
+			continue
+		}
+		total++
+		if peers[i].Status.SessionState == networkv1alpha1.BGPPeerStateEstablished {
+			established++
+		}
+	}
+	router.Status.Peers = networkv1alpha1.BGPRouterPeerSummary{Total: total, Established: established}
+	cond := metav1.Condition{
+		Type: networkv1alpha1.ConditionTypeReady, ObservedGeneration: router.Generation,
+		Status: metav1.ConditionTrue, Reason: reasonPeersEstablished,
+		Message: fmt.Sprintf("%d of %d peers Established", established, total),
+	}
+	if established < total {
+		cond.Status, cond.Reason = metav1.ConditionFalse, reasonPeersNotUp
+	}
+	meta.SetStatusCondition(&router.Status.Conditions, cond)
 }
 
 // refuseCompile reports a compile refusal. An unresolved reference is a
@@ -545,6 +585,10 @@ func (r *Reconciler) refuse(
 		refs.Status, refs.Reason, refs.Message = metav1.ConditionFalse, reason, message
 	}
 	meta.SetStatusCondition(&router.Status.Conditions, refs)
+	meta.SetStatusCondition(&router.Status.Conditions, metav1.Condition{
+		Type: networkv1alpha1.ConditionTypeReady, Status: metav1.ConditionFalse, ObservedGeneration: gen,
+		Reason: reasonNotAccepted, Message: "the router is not accepted: " + message,
+	})
 	router.Status.ObservedGeneration = gen
 	return r.patchStatus(ctx, before, router)
 }
@@ -556,7 +600,33 @@ func (r *Reconciler) patchStatus(ctx context.Context, before, router *networkv1a
 	if equality.Semantic.DeepEqual(before.Status, router.Status) {
 		return nil
 	}
-	return r.Status().Patch(ctx, router, client.MergeFrom(before))
+	data, err := statusPatch(before, router)
+	if err != nil {
+		return err
+	}
+	return r.Status().Patch(ctx, router, client.RawPatch(types.MergePatchType, data))
+}
+
+// statusPatch returns the JSON merge patch from before to router. A merge
+// patch carries only the fields that changed, but the stored status may have
+// no peers object yet, and the schema requires both of its counts, so a
+// change to one count alone would be refused. The patch sends the whole
+// object whenever it sends any of it.
+func statusPatch(before, router *networkv1alpha1.BGPRouter) ([]byte, error) {
+	data, err := client.MergeFrom(before).Data(router)
+	if err != nil {
+		return nil, err
+	}
+	var patch map[string]any
+	if err := json.Unmarshal(data, &patch); err != nil {
+		return nil, err
+	}
+	if status, ok := patch["status"].(map[string]any); ok {
+		if _, ok := status["peers"]; ok {
+			status["peers"] = router.Status.Peers
+		}
+	}
+	return json.Marshal(patch)
 }
 
 // SetupWithManager watches fabric routers, the revisions they control, and
@@ -586,12 +656,35 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		UpdateFunc:  func(e event.UpdateEvent) bool { return e.ObjectOld.GetUID() != e.ObjectNew.GetUID() },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
+	// A peer's session state refreshes the router it names, and only that one.
+	peerRouter := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+		peer, ok := o.(*networkv1alpha1.BGPPeer)
+		if !ok || peer.Spec.RouterRef == nil {
+			return nil
+		}
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{
+			Namespace: peer.Namespace, Name: peer.Spec.RouterRef.Name}}}
+	})
+	sessionStateChanged := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPeer, ok1 := e.ObjectOld.(*networkv1alpha1.BGPPeer)
+			newPeer, ok2 := e.ObjectNew.(*networkv1alpha1.BGPPeer)
+			return ok1 && ok2 && oldPeer.Status.SessionState != newPeer.Status.SessionState
+		},
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("fabric-router-revisions").
 		For(&networkv1alpha1.BGPRouter{}).
 		Owns(&networkv1alpha1.FabricRouterRevision{}).
 		Watches(&networkv1alpha1.BGPRouter{}, namespaceRouters).
-		Watches(&networkv1alpha1.BGPPeer{}, namespaceRouters).
+		// A peer's spec compiles into its router's revision. Its status,
+		// which the node agent rewrites with each session change, does
+		// not, so only the router's own summary follows it.
+		Watches(&networkv1alpha1.BGPPeer{}, namespaceRouters, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&networkv1alpha1.BGPPeer{}, peerRouter, builder.WithPredicates(sessionStateChanged)).
 		Watches(&networkv1alpha1.BGPPeerProfile{}, namespaceRouters).
 		Watches(&networkv1alpha1.BGPPolicy{}, namespaceRouters).
 		Watches(&networkv1alpha1.BGPPrefixList{}, namespaceRouters).

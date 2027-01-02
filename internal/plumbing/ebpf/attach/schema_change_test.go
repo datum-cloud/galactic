@@ -118,8 +118,12 @@ func TestLoad_DropReasonsGrowthKeepsVIPXlatRows(t *testing.T) {
 	}
 	defer objs.Close() //nolint:errcheck // test-owned objects
 
-	if got := objs.DropReasons.MaxEntries(); got != prog.DropReasonListenerUnmatchedEgress+1 {
-		t.Errorf("drop_reasons entries = %d after reload, want %d", got, prog.DropReasonListenerUnmatchedEgress+1)
+	var highest uint32
+	for reason := range prog.DropReasonNames {
+		highest = max(highest, reason)
+	}
+	if got := objs.DropReasons.MaxEntries(); got != highest+1 {
+		t.Errorf("drop_reasons entries = %d after reload, want %d", got, highest+1)
 	}
 	var v prog.UsidVipXlatValue
 	if err := objs.VipXlatTable.Lookup(row, &v); err != nil {

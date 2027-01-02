@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,7 @@ import (
 const (
 	testVPCName     = "prod"
 	credA1          = "cred-a1"
+	credToken       = "cred-token"
 	testVPCUID      = "vpc-uid"
 	testHolder      = "proc"
 	testIncarnation = "lease-uid"
@@ -62,6 +64,8 @@ var grants = map[string]Grant{
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:1::/96")},
 	"cred-a2": {Connector: "a2", Principal: "a2", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC, Service: svcA,
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:2::/96")},
+	credToken: {Connector: "token", Principal: "token", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC,
+		Service: svcA, Prefix: netip.MustParsePrefix("fd00:10:0:1:4:1::/112"), SingleRequest: true},
 	"cred-b": {Connector: "b", Principal: "b", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC, Service: svcB,
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:3::/96")},
 }
@@ -82,6 +86,10 @@ type harness struct {
 	hosts map[string]*os.File
 	// openErr fails OpenDevice.
 	openErr error
+	// finalizeAttachments gives every EdgeAttachment the adapter requests a
+	// finalizer, so a deleted one lingers as Terminating, as core's does
+	// until its node releases it.
+	finalizeAttachments bool
 	// programAttachment sets an attachment's status as core and its node
 	// would; nil leaves it untouched.
 	programAttachment func(*galacticv1alpha1.EdgeAttachment)
@@ -128,6 +136,30 @@ type harness struct {
 	// stalled counts the EdgeRoute calls stallRoutes has held, by verb and
 	// route name, such as "create/" + name.
 	stalled map[string]int
+	// onRoute, when set, makes each EdgeRoute read, create, update and delete
+	// of the adapter: call makes the call it replaces.
+	onRoute func(verb, name string, call func() error) error
+	// beforeDelete, when set, runs once before the adapter's next delete of an
+	// EdgeRoute.
+	beforeDelete func()
+}
+
+// routeCall makes call through onRoute, when that is set and obj is an
+// EdgeRoute.
+func (h *harness) routeCall(verb string, obj client.Object, name string, call func() error) error {
+	h.mu.Lock()
+	on := h.onRoute
+	h.mu.Unlock()
+	if _, ok := obj.(*galacticv1alpha1.EdgeRoute); !ok || on == nil {
+		return call()
+	}
+	return on(verb, name, call)
+}
+
+func (h *harness) setOnRoute(f func(verb, name string, call func() error) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onRoute = f
 }
 
 // routeWrite holds an EdgeRoute verb call on the route named name while
@@ -216,24 +248,32 @@ func newHarness(t *testing.T) *harness {
 					return err
 				}
 				obj.SetUID(types.UID(rand.Text()))
-				return c.Create(ctx, obj, opts...)
+				if _, ok := obj.(*galacticv1alpha1.EdgeAttachment); ok && h.finalizeAttachments {
+					obj.SetFinalizers([]string{galacticv1alpha1.EdgeAttachmentFinalizer})
+				}
+				return h.routeCall("create", obj, obj.GetName(), func() error { return c.Create(ctx, obj, opts...) })
 			},
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object,
 				opts ...client.UpdateOption) error {
 				if err := h.routeWrite(ctx, "update", obj); err != nil {
 					return err
 				}
-				err := c.Update(ctx, obj, opts...)
+				err := h.routeCall("update", obj, obj.GetName(), func() error { return c.Update(ctx, obj, opts...) })
 				if rt, ok := obj.(*galacticv1alpha1.EdgeRoute); ok && err == nil && rt.Spec.Claim != nil &&
 					rt.Spec.Claim.Released {
 					h.record("claim released")
 				}
 				return err
 			},
-			// The fake API server ignores a delete's UID precondition;
-			// this enforces it as the real one does.
+			// The fake API server ignores a delete's preconditions; this
+			// enforces them as the real one does.
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object,
 				opts ...client.DeleteOption) error {
+				if _, ok := obj.(*galacticv1alpha1.EdgeRoute); ok && h.beforeDelete != nil {
+					f := h.beforeDelete
+					h.beforeDelete = nil
+					f()
+				}
 				do := &client.DeleteOptions{}
 				do.ApplyOptions(opts)
 				if do.Preconditions != nil && do.Preconditions.UID != nil {
@@ -241,12 +281,13 @@ func newHarness(t *testing.T) *harness {
 					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), cur); err != nil {
 						return err
 					}
-					if cur.GetUID() != *do.Preconditions.UID {
+					if v := do.Preconditions.ResourceVersion; cur.GetUID() != *do.Preconditions.UID ||
+						v != nil && *v != cur.GetResourceVersion() {
 						return apierrors.NewConflict(schema.GroupResource{}, obj.GetName(),
-							errors.New("UID precondition failed"))
+							errors.New("precondition failed"))
 					}
 				}
-				err := c.Delete(ctx, obj, opts...)
+				err := h.routeCall("delete", obj, obj.GetName(), func() error { return c.Delete(ctx, obj, opts...) })
 				if _, ok := obj.(*galacticv1alpha1.EdgeAttachment); ok && err == nil {
 					h.record("attachment deleted")
 				}
@@ -351,7 +392,7 @@ func (h *harness) Authorize(ctx context.Context, credential, vpc string) (Grant,
 
 // issueSuccessor makes the authority issue connector a new authorization
 // after it retired the last, as it does once core releases the connector.
-func (h *harness) issueSuccessor(connector string) {
+func (h *harness) issueSuccessor(connector string) { //nolint:unparam // the tests share one connector
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.retired, connector)
@@ -451,8 +492,9 @@ func (h *harness) accepted(rt *galacticv1alpha1.EdgeRoute) {
 	rt.Status.Accepted = &galacticv1alpha1.EdgeRouteHolder{Epoch: cl.Epoch, Attachment: cl.Attachment,
 		AttachmentUID: string(att.UID), Instance: cl.HolderInstance, InstanceIncarnation: testIncarnation,
 		InstanceEpoch: cl.InstanceEpoch, Node: testNode}
-	meta.SetStatusCondition(&rt.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeRouteAccepted,
-		Status: metav1.ConditionTrue, Reason: "Accepted"})
+	for _, c := range []string{galacticv1alpha1.EdgeRouteAccepted, galacticv1alpha1.EdgeRoutePublished} {
+		meta.SetStatusCondition(&rt.Status.Conditions, metav1.Condition{Type: c, Status: metav1.ConditionTrue, Reason: c})
+	}
 }
 
 // core applies programAttachment and acceptRoute once to every object.
@@ -726,6 +768,7 @@ func TestAdmitFailsClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
+			h.finalizeAttachments = true
 			if tc.program != nil {
 				h.programAttachment = tc.program(h)
 			}
@@ -753,10 +796,72 @@ func TestAdmitFailsClosed(t *testing.T) {
 			if !errors.Is(tc.want, ErrUnavailable) || tc.noLease {
 				return
 			}
-			if got := ready(h.attachment(svcA)); got != tc.wantReady {
+			// The refused request created the attachment, so it is deleted and
+			// lingers as Terminating, reporting the Ready state of the refusal.
+			att := h.attachment(svcA)
+			if got := ready(att); got != tc.wantReady {
 				t.Fatalf("attachment Ready = %q, want %q", got, tc.wantReady)
 			}
+			if att.DeletionTimestamp == nil {
+				t.Fatal("the refused request's attachment was not deleted")
+			}
 		})
+	}
+}
+
+// releasingAuthorizer is the harness's Authorizer, also told of the grants
+// that were never admitted.
+type releasingAuthorizer struct {
+	*harness
+	mu       sync.Mutex
+	released []string
+}
+
+func (r *releasingAuthorizer) Release(_ context.Context, g Grant) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.released = append(r.released, g.Connector)
+	return nil
+}
+
+func (r *releasingAuthorizer) releases() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.released)
+}
+
+// TestAFailedAdmissionReleasesItsGrant checks that an Authorizer that
+// implements Releaser is told once of a grant it issued that was never
+// admitted, and never of one that was.
+func TestAFailedAdmissionReleasesItsGrant(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	r := &releasingAuthorizer{harness: h}
+	h.a.cfg.Authorizer = r
+	h.a.setLease(nil)
+	if _, err := h.a.Admit(context.Background(), credA1, testVPCName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Admit with no lease: %v, want unavailable", err)
+	}
+	if got := r.releases(); !slices.Equal(got, []string{"a1"}) {
+		t.Fatalf("released %q, want the refused request's grant once", got)
+	}
+	if _, err := h.a.Admit(context.Background(), "nope", testVPCName); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Admit with an unknown credential: %v, want unauthenticated", err)
+	}
+	if got := r.releases(); len(got) != 1 {
+		t.Fatalf("released %q, want nothing more for a credential Authorize refused", got)
+	}
+}
+
+func TestASuccessfulAdmissionReleasesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	r := &releasingAuthorizer{harness: h}
+	h.a.cfg.Authorizer = r
+	l := h.admit(credA1)
+	defer func() { _ = l.Close() }()
+	if got := r.releases(); len(got) != 0 {
+		t.Fatalf("released %q after a successful admission", got)
 	}
 }
 
@@ -950,6 +1055,9 @@ func TestReplacementFailingPathProbe(t *testing.T) {
 		t.Fatalf("%s admissions = %v, want 1", admitPathMTU, got)
 	}
 	expectLive(t, l1, "a request whose path probe failed")
+	if att := h.attachment(svcA); att.DeletionTimestamp != nil {
+		t.Fatal("a failed probe deleted the attachment an open request holds")
+	}
 	if !l1.(*session).forwarding() {
 		t.Fatal("the HTTP/2 request stopped forwarding")
 	}
@@ -2258,6 +2366,9 @@ func TestAdoptTerminatingAttachment(t *testing.T) {
 	if err := h.c.Update(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
+	// The refused request's authorization was retired; the authority issues
+	// the connector a new one once core releases the old.
+	h.issueSuccessor("a1")
 	h.a.cfg.Prepare = 2 * time.Second
 	l := h.admit(credA1)
 	defer func() { _ = l.Close() }()
@@ -2290,6 +2401,9 @@ func TestRevokeDuringAdmission(t *testing.T) {
 	if err := <-done; !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("a request revoked during admission = %v, want a refusal", err)
 	}
+	// The refused request's authorization was retired; the authority issues
+	// the connector a new one.
+	h.issueSuccessor("a1")
 	l := h.admit(credA1)
 	defer func() { _ = l.Close() }()
 }
@@ -2409,6 +2523,31 @@ func TestNoReconnectRetiresAtGrace(t *testing.T) {
 	h.timers.advance(time.Hour)
 	if retired := h.retiredCounts(); retired["a1"] != 1 {
 		t.Fatalf("retired %v, want a1 once", retired)
+	}
+}
+
+// TestASingleRequestsGrantIsRetiredAtOnce ends a request whose grant no later
+// request can take over, as a bearer token's. The grant is retired with it, so
+// its client can return at once, while another connector's waits out the grace.
+func TestASingleRequestsGrantIsRetiredAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	token, connector := h.admit(credToken), h.admit(credA1)
+	for _, l := range []connectip.Lease{token, connector} {
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if retired := h.retiredCounts(); retired["token"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v as the requests ended, want token once", retired)
+	}
+	if n := h.timers.live(); n != 1 {
+		t.Fatalf("%d grace timers, want the connector's alone", n)
+	}
+	h.timers.advance(time.Minute)
+	if retired := h.retiredCounts(); retired["token"] != 1 || retired["a1"] != 1 {
+		t.Fatalf("retired %v after the grace, want each once", retired)
 	}
 }
 

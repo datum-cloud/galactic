@@ -96,6 +96,17 @@ type BGPRouterSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	AddressFamilies []AddressFamily `json:"addressFamilies"`
 
+	// FamilySettings holds router-wide settings for families listed in
+	// addressFamilies; the fabric router controller refuses an entry for
+	// any other family. Honored by the fabric router implementation only;
+	// the Galactic EVPN router ignores it.
+	// +optional
+	// +listType=map
+	// +listMapKey=afi
+	// +listMapKey=safi
+	// +kubebuilder:validation:MaxItems=2
+	FamilySettings []BGPRouterFamilySettings `json:"familySettings,omitempty"`
+
 	// SRv6Locator is the SRv6 locator block this router owns, expressed as an
 	// IPv6 CIDR (e.g. "2001:db8:ff01::/48"). Individual SRv6 endpoint SIDs are
 	// host addresses within this block.
@@ -121,6 +132,27 @@ type BGPRouterSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	ListenPort *int32 `json:"listenPort,omitempty"`
+}
+
+// BGPRouterFamilySettings holds one unicast family's router-wide settings.
+//
+// +kubebuilder:validation:XValidation:rule="(self.afi == 'ipv4' || self.afi == 'ipv6') && self.safi == 'unicast'",message="family settings cover ipv4 or ipv6 unicast"
+type BGPRouterFamilySettings struct {
+	// AFI is the address family indicator.
+	AFI AFI `json:"afi"`
+
+	// SAFI is the subsequent address family indicator.
+	SAFI SAFI `json:"safi"`
+
+	// MaximumPaths is the most eBGP-learned paths to one prefix the router
+	// installs as equal-cost multipath. Paths from different neighbor ASNs
+	// also need the class's asPathMultipathRelax. Unset leaves the
+	// implementation's default, which is 64 for the pinned FRR build, also
+	// its limit.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	MaximumPaths *int32 `json:"maximumPaths,omitempty"`
 }
 
 // BGPRouterStatus defines the observed state of a BGPRouter.

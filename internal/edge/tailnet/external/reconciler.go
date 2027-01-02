@@ -10,12 +10,16 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
-	"strings"
+	"slices"
+	"time"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +39,18 @@ import (
 // holds the name of an ExternalTailnet's key copy.
 var ErrKeyCopyTaken = errors.New("key copy name held by a Secret of another ExternalTailnet")
 
+// ErrKeyReaderUnbounded is returned when the admission policies that
+// bound the auth key RoleBindings are not in place.
+var ErrKeyReaderUnbounded = errors.New("auth key RoleBindings are not bounded by their admission policies")
+
+var errKeyReaderPending = errors.New("auth key RoleBinding not yet in force")
+
+const (
+	defaultKeyInterval   = time.Minute
+	defaultSweepInterval = 10 * time.Minute
+	keyReaderRetry       = time.Second
+)
+
 // Reconciler derives each ExternalTailnet's EdgeService and key copy, and
 // writes its status.
 type Reconciler struct {
@@ -47,12 +63,20 @@ type Reconciler struct {
 	// ProviderNamespace holds the provider's key copies, EdgeInstances,
 	// EdgeAttachments, EdgeRoutes and ExternalTailnetReports.
 	ProviderNamespace string
+	// Now is the clock peers expire by. Nil uses time.Now.
+	Now func() time.Time
+	// KeyInterval is how often source auth keys are read again. Zero uses
+	// one minute.
+	KeyInterval time.Duration
+	// SweepInterval is how often RoleBindings left in a namespace without
+	// an ExternalTailnet are deleted. Zero uses ten minutes.
+	SweepInterval time.Duration
 }
 
 // SetupWithManager registers the reconciler with mgr. Besides its own
-// objects it watches the gVPCs and their VPCAttachments, the source Secrets
-// (metadata only), and the provider's reports, attachments, routes and
-// Translated links' peers.
+// objects it watches the gVPCs and their VPCAttachments, and the provider's
+// reports, attachments, routes and Translated links' peers. It watches no
+// Secret: Reconcile reads each auth key again every KeyInterval.
 func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
 	if r.Provider == "" || r.ProviderNamespace == "" {
 		return errors.New("external tailnet reconciler needs a provider and its namespace")
@@ -60,13 +84,15 @@ func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
 	inProvider := predicate.NewPredicateFuncs(func(o client.Object) bool {
 		return o.GetNamespace() == r.ProviderNamespace
 	})
+	if err := mgr.Add(manager.RunnableFunc(r.sweepKeyReaders)); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("external-tailnet").
 		For(&galacticv1alpha1.ExternalTailnet{}, builder.WithPredicates(tailnetChanged())).
 		Owns(&galacticv1alpha1.EdgeService{}).
 		Watches(&cloudv1alpha1.VPC{}, handler.EnqueueRequestsFromMapFunc(r.forVPC)).
 		Watches(&cloudv1alpha1.VPCAttachment{}, handler.EnqueueRequestsFromMapFunc(r.forVPCAttachment)).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.forSecret), builder.OnlyMetadata).
 		Watches(&galacticv1alpha1.ExternalTailnetReport{}, handler.EnqueueRequestsFromMapFunc(r.forReport),
 			builder.WithPredicates(inProvider)).
 		Watches(&galacticv1alpha1.EdgeAttachment{}, handler.EnqueueRequestsFromMapFunc(r.forAttachment),
@@ -108,10 +134,29 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 	obs, err := r.serve(ctx, &et)
+	if errors.Is(err, errKeyReaderPending) {
+		return ctrl.Result{RequeueAfter: keyReaderRetry}, nil
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, r.writeStatus(ctx, &et, obs)
+	// Neither a departed peer nor a changed auth key raises an event: come
+	// back when the next peer expires or the key is due to be read again.
+	return ctrl.Result{RequeueAfter: r.requeueAfter(obs)}, r.writeStatus(ctx, &et, obs)
+}
+
+func (r *Reconciler) requeueAfter(obs Observed) time.Duration {
+	if obs.Refusal != nil {
+		return obs.PeersExpireIn
+	}
+	after := r.KeyInterval
+	if after == 0 {
+		after = defaultKeyInterval
+	}
+	if obs.PeersExpireIn > 0 {
+		after = min(after, obs.PeersExpireIn)
+	}
+	return after
 }
 
 // serve brings et's EdgeService and key copy in line with its spec, and
@@ -149,9 +194,14 @@ func (r *Reconciler) serve(ctx context.Context, et *galacticv1alpha1.ExternalTai
 		return Observed{}, err
 	}
 	if Translated(et) {
-		if obs.Peers, err = r.allocatePeers(ctx, et, grant); err != nil {
+		peers, next, err := r.expirePeers(ctx, et)
+		if err != nil {
 			return Observed{}, err
 		}
+		if obs.Peers, err = r.allocatePeers(ctx, et, grant, peers); err != nil {
+			return Observed{}, err
+		}
+		obs.PeersExpireIn = next
 	}
 	return obs, r.observe(ctx, et, svc, &obs)
 }
@@ -361,12 +411,20 @@ func (r *Reconciler) workloadSubnets(ctx context.Context, et *galacticv1alpha1.E
 // returns why the key could not be read, leaving any copy as it is.
 func (r *Reconciler) ensureKeyCopy(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) (string, error) {
 	ref := et.Spec.AuthKeySecretRef
+	bound, bindErr := r.ensureKeyReader(ctx, et.Namespace)
 	var src corev1.Secret
-	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: et.Namespace, Name: ref.Name}, &src); err != nil {
-		if apierrors.IsNotFound(err) {
-			return fmt.Sprintf("Secret %s does not exist", ref.Name), nil
-		}
-		return "", err
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: et.Namespace, Name: ref.Name}, &src)
+	if apierrors.IsForbidden(err) && bound {
+		return "", errKeyReaderPending
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", errors.Join(err, bindErr)
+	}
+	if bindErr != nil {
+		ctrl.LoggerFrom(ctx).Error(bindErr, "auth key read without its RoleBinding", "namespace", et.Namespace)
+	}
+	if err != nil {
+		return fmt.Sprintf("Secret %s does not exist", ref.Name), nil
 	}
 	value := src.Data[ref.Key]
 	if len(value) == 0 {
@@ -374,7 +432,7 @@ func (r *Reconciler) ensureKeyCopy(ctx context.Context, et *galacticv1alpha1.Ext
 	}
 	desired := DesiredKeyCopy(et, r.ProviderNamespace, value)
 	var existing corev1.Secret
-	err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+	err = r.Client.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
 	switch {
 	case apierrors.IsNotFound(err):
 		if err := r.Client.Create(ctx, desired); err != nil {
@@ -395,6 +453,95 @@ func (r *Reconciler) ensureKeyCopy(ctx context.Context, et *galacticv1alpha1.Ext
 			"secret", existing.Namespace+"/"+existing.Name)
 	}
 	return "", nil
+}
+
+func (r *Reconciler) ensureKeyReader(ctx context.Context, namespace string) (bool, error) {
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: KeyReaderName}, &rbacv1.RoleBinding{})
+	if err == nil || !apierrors.IsNotFound(err) {
+		return false, err
+	}
+	if err := r.checkKeyReaderPolicies(ctx); err != nil {
+		return false, err
+	}
+	err = r.Client.Create(ctx, DesiredKeyReaderBinding(namespace))
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		return false, fmt.Errorf("bind auth key reader: %w", err)
+	}
+	ctrl.LoggerFrom(ctx).Info("bound external tailnet auth key reader", "namespace", namespace)
+	return true, nil
+}
+
+func (r *Reconciler) checkKeyReaderPolicies(ctx context.Context) error {
+	if _, err := r.denyingBinding(ctx, RoleBindingPolicyName); err != nil {
+		return err
+	}
+	binding, err := r.denyingBinding(ctx, KeyReaderName)
+	if err != nil {
+		return err
+	}
+	param := binding.Spec.ParamRef
+	if param == nil || param.ParameterNotFoundAction == nil || *param.ParameterNotFoundAction != admissionv1.DenyAction {
+		return fmt.Errorf("%w: binding %s admits a namespace without an ExternalTailnet",
+			ErrKeyReaderUnbounded, KeyReaderName)
+	}
+	return nil
+}
+
+func (r *Reconciler) denyingBinding(
+	ctx context.Context, name string,
+) (*admissionv1.ValidatingAdmissionPolicyBinding, error) {
+	key := types.NamespacedName{Name: name}
+	var policy admissionv1.ValidatingAdmissionPolicy
+	if err := r.Client.Get(ctx, key, &policy); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrKeyReaderUnbounded, err)
+	}
+	var binding admissionv1.ValidatingAdmissionPolicyBinding
+	if err := r.Client.Get(ctx, key, &binding); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrKeyReaderUnbounded, err)
+	}
+	if binding.Spec.PolicyName != name || !slices.Contains(binding.Spec.ValidationActions, admissionv1.Deny) {
+		return nil, fmt.Errorf("%w: binding %s does not deny", ErrKeyReaderUnbounded, name)
+	}
+	return &binding, nil
+}
+
+func (r *Reconciler) releaseKeyReader(ctx context.Context, namespace string, released types.UID) error {
+	var links galacticv1alpha1.ExternalTailnetList
+	if err := r.Client.List(ctx, &links, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+	for i := range links.Items {
+		if l := &links.Items[i]; l.UID != released && l.DeletionTimestamp.IsZero() {
+			return nil
+		}
+	}
+	return client.IgnoreNotFound(r.Client.Delete(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: KeyReaderName}}))
+}
+
+func (r *Reconciler) sweepKeyReaders(ctx context.Context) error {
+	interval := r.SweepInterval
+	if interval == 0 {
+		interval = defaultSweepInterval
+	}
+	wait.UntilWithContext(ctx, func(ctx context.Context) {
+		if err := r.releaseUnusedKeyReaders(ctx); err != nil && ctx.Err() == nil {
+			ctrl.LoggerFrom(ctx).Error(err, "sweep external tailnet auth key readers")
+		}
+	}, interval)
+	return nil
+}
+
+func (r *Reconciler) releaseUnusedKeyReaders(ctx context.Context) error {
+	var bindings rbacv1.RoleBindingList
+	if err := r.Client.List(ctx, &bindings, client.MatchingFields{"metadata.name": KeyReaderName}); err != nil {
+		return err
+	}
+	var errs []error
+	for i := range bindings.Items {
+		errs = append(errs, r.releaseKeyReader(ctx, bindings.Items[i].Namespace, ""))
+	}
+	return errors.Join(errs...)
 }
 
 // observe reads the provider's reports and attachments for svc, and the
@@ -450,7 +597,8 @@ func (r *Reconciler) writeStatus(ctx context.Context, et *galacticv1alpha1.Exter
 	return r.Client.Status().Update(ctx, et)
 }
 
-// finalize deletes et's EdgeService, key copy and peers, then releases et.
+// finalize deletes et's EdgeService, key copy and peers, and the auth key
+// RoleBinding of a namespace et is the last to use, then releases et.
 func (r *Reconciler) finalize(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) error {
 	if !controllerutil.ContainsFinalizer(et, Finalizer) {
 		return nil
@@ -459,6 +607,9 @@ func (r *Reconciler) finalize(ctx context.Context, et *galacticv1alpha1.External
 		return err
 	}
 	if err := r.deletePeers(ctx, et); err != nil {
+		return err
+	}
+	if err := r.releaseKeyReader(ctx, et.Namespace, et.UID); err != nil {
 		return err
 	}
 	base := et.DeepCopy()
@@ -535,21 +686,6 @@ func (r *Reconciler) forVPCAttachment(ctx context.Context, o client.Object) []re
 	}
 	return r.list(ctx, va.Namespace, func(et *galacticv1alpha1.ExternalTailnet) bool {
 		return Translated(et) && et.Spec.VPCRef.Name == va.Spec.VPC.Name
-	})
-}
-
-// forSecret maps a key copy to its ExternalTailnet, and any other Secret
-// to the ExternalTailnets whose key it holds.
-func (r *Reconciler) forSecret(ctx context.Context, o client.Object) []reconcile.Request {
-	if o.GetNamespace() == r.ProviderNamespace && o.GetLabels()[LabelUID] != "" {
-		ns, name, ok := strings.Cut(o.GetAnnotations()[AnnotationSource], "/")
-		if !ok {
-			return nil
-		}
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}}
-	}
-	return r.list(ctx, o.GetNamespace(), func(et *galacticv1alpha1.ExternalTailnet) bool {
-		return et.Spec.AuthKeySecretRef.Name == o.GetName()
 	})
 }
 

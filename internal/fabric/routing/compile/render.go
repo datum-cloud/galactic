@@ -25,6 +25,7 @@ func (c *compiler) render() string {
 	c.renderPrefixLists(w)
 	c.renderCommunitySets(w)
 	c.renderPolicies(w)
+	c.renderBFD(w)
 	return w.String()
 }
 
@@ -84,6 +85,9 @@ func (c *compiler) renderRouterBGP(w *writer) {
 	}
 	if !p.IPv4UnicastDefault {
 		w.line(" no bgp default ipv4-unicast")
+	}
+	if p.ASPathMultipathRelax {
+		w.line(" bgp bestpath as-path multipath-relax")
 	}
 	if p.AllowMartianNexthop {
 		w.line(" bgp allow-martian-nexthop")
@@ -162,6 +166,45 @@ func renderTransport(w *writer, who string, t *networkv1alpha1.BGPPeerTransport)
 	if t.ConnectRetrySeconds != nil {
 		w.line(" neighbor %s timers connect %d", who, *t.ConnectRetrySeconds)
 	}
+	if t.BFDProfile != nil {
+		// FRR displays the bare line beside the profile it names.
+		w.line(" neighbor %s bfd", who)
+		w.line(" neighbor %s bfd profile %s", who, *t.BFDProfile)
+	}
+	if t.ExtendedNextHop != nil && *t.ExtendedNextHop {
+		w.line(" neighbor %s capability extended-nexthop", who)
+	}
+}
+
+// FRR's BFD session defaults, which it leaves out of a profile it displays.
+const (
+	bfdDefaultDetectMultiplier = 3
+	bfdDefaultInterval         = 300
+)
+
+// renderBFD writes bfdd's profile block.
+func (c *compiler) renderBFD(w *writer) {
+	profiles := c.in.Parameters.Spec.BFDProfiles
+	if len(profiles) == 0 {
+		return
+	}
+	w.line("bfd")
+	for _, bp := range profiles {
+		w.line(" profile %s", bp.Name)
+		if bp.DetectMultiplier != nil && *bp.DetectMultiplier != bfdDefaultDetectMultiplier {
+			w.line("  detect-multiplier %d", *bp.DetectMultiplier)
+		}
+		if bp.ReceiveIntervalMilliseconds != nil && *bp.ReceiveIntervalMilliseconds != bfdDefaultInterval {
+			w.line("  receive-interval %d", *bp.ReceiveIntervalMilliseconds)
+		}
+		if bp.TransmitIntervalMilliseconds != nil && *bp.TransmitIntervalMilliseconds != bfdDefaultInterval {
+			w.line("  transmit-interval %d", *bp.TransmitIntervalMilliseconds)
+		}
+		w.line(" exit")
+		w.line(" !")
+	}
+	w.line("exit")
+	w.line("!")
 }
 
 // overriddenTransport is the part of a peer's transport that differs from
@@ -184,6 +227,13 @@ func overriddenTransport(own, inherited *networkv1alpha1.BGPPeerTransport) *netw
 	if own.ConnectRetrySeconds != nil &&
 		!equalInt32(own.ConnectRetrySeconds, inherited.ConnectRetrySeconds) {
 		out.ConnectRetrySeconds = own.ConnectRetrySeconds
+	}
+	if own.BFDProfile != nil && (inherited.BFDProfile == nil || *own.BFDProfile != *inherited.BFDProfile) {
+		out.BFDProfile = own.BFDProfile
+	}
+	if own.ExtendedNextHop != nil && *own.ExtendedNextHop &&
+		(inherited.ExtendedNextHop == nil || !*inherited.ExtendedNextHop) {
+		out.ExtendedNextHop = own.ExtendedNextHop
 	}
 	return out
 }
@@ -253,7 +303,21 @@ func (c *compiler) renderAddressFamily(w *writer, f family, peers []networkv1alp
 			c.renderFamilySettings(w, p.Spec.Address, overriddenFamily(own, profileFamily(profile, f)), false)
 		}
 	}
+	// FRR displays maximum-paths after the neighbors and hides its default.
+	if n := c.maximumPaths(f); n != nil && *n != frrMaxPaths {
+		w.line("  maximum-paths %d", *n)
+	}
 	w.line(" exit-address-family")
+}
+
+// maximumPaths is the router's maximum-paths for f, or nil when unset.
+func (c *compiler) maximumPaths(f family) *int32 {
+	for _, fs := range c.in.Router.Spec.FamilySettings {
+		if fs.AFI == f.afi && fs.SAFI == f.safi {
+			return fs.MaximumPaths
+		}
+	}
+	return nil
 }
 
 func ownFamilySettings(p *networkv1alpha1.BGPPeer, f family) *networkv1alpha1.BGPPeerFamilySettings {

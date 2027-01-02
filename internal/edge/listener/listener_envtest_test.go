@@ -83,6 +83,20 @@ func TestListenerAdmission(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// An accepted listener keeps its services while the condition catches up,
+	// and says it is waiting.
+	f.expectCondition("unadmitted", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAwaitingAdmission)
+	udp := ServiceName("unadmitted", galacticv1alpha1.EdgeListenerProtocolUDP, 443)
+	tcp := ServiceName("unadmitted", galacticv1alpha1.EdgeListenerProtocolTCP, 443)
+	for _, n := range []string{udp, tcp} {
+		if f.netsvc(n) == nil {
+			t.Fatalf("NetworkService %s was deleted while the EdgeService's admission was a generation behind", n)
+		}
+	}
+	f.admitService(unadmitted, metav1.ConditionTrue)
+	f.expectCondition("unadmitted", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
+	// A current Admitted False withdraws the services.
+	f.admitService(unadmitted, metav1.ConditionFalse)
 	expectRefused("unadmitted", notGranted)
 	if err := f.admin.Delete(ctx, f.listener("unadmitted")); err != nil {
 		t.Fatal(err)

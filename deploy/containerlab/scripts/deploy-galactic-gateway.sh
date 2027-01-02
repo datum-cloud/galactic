@@ -66,7 +66,8 @@ wait_bindings() {
   done
 }
 
-for site in dfw sjc iad; do
+deploy_site() {
+  local site=$1
   node=$(control_plane "${site}")
   echo "Applying galactic-gateway/${site} to ${node}..."
   copy_to "${node}" galactic-gateway
@@ -80,6 +81,9 @@ for site in dfw sjc iad; do
   # rules.
   docker exec "${node}" kubectl -n galactic-system delete servicevipbindings \
     -l "app.kubernetes.io/managed-by!=galactic-router" --ignore-not-found
+  # GALACTIC_XDP_MODE from XDP_MODE, on the shard too, so the two keep
+  # resolving one mode (lib.sh apply_xdp_mode).
+  apply_xdp_mode "${node}"
   for gw in ${GATEWAY_NODES[${site}]}; do
     docker exec "${node}" kubectl -n galactic-system rollout status daemonset "galactic-gateway-${gw}" --timeout=180s
   done
@@ -94,6 +98,7 @@ for site in dfw sjc iad; do
   wait_bindings "${node}" "${NS60_BINDINGS}" 60
   docker exec "${node}" kubectl -n galactic-system wait servicevipbinding \
     -l "${GENERATED_BINDINGS}" --for=condition=Bound --timeout=60s
-done
+}
+parallel_sites deploy_site dfw sjc iad
 
 echo "Done."

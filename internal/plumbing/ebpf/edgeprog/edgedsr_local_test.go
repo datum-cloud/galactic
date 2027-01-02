@@ -5,151 +5,207 @@
 package edgeprog
 
 import (
-	"bytes"
 	"encoding/binary"
 	"net/netip"
 	"testing"
+
+	"github.com/cilium/ebpf"
 )
 
-// localEncap is an encapsulation source on testUSID's node: its first 64
-// bits, the Block and Node ID, are testUSID's.
-var localEncap = netip.MustParseAddr("fc00:1:2::1")
+// localMetaMagicV2 and localMetaLen mirror localprog/local_meta.h's GLM2.
+const (
+	localMetaMagicV2 = 0x474c4d32
+	localMetaLen     = 24
+)
 
-// TestEdgeLB_LocalBackendGoesToKernel covers a backend on the gateway's own
-// node, for both VIP families: edge_lb pushes the outer header as for any
-// backend but hands the packet to the kernel, framed as it arrived, without a
-// FIB lookup, so the uplink's usid_ingress decapsulates and delivers it. No
-// route to the uSID exists, as on a node whose own locator is a discard
-// route. The packet counts in local_deliveries, not as a drop or a neighbor
-// fallback.
-func TestEdgeLB_LocalBackendGoesToKernel(t *testing.T) {
-	for _, tt := range []struct {
-		name  string
-		build func(t *testing.T, objs *EdgedsrObjects) (EdgedsrVipKey, []byte, int)
-	}{
-		{name: "IPv6 VIP", build: func(t *testing.T, objs *EdgedsrObjects) (EdgedsrVipKey, []byte, int) {
-			vip := netip.MustParseAddr("2001:db8::100")
-			key := putIPv4VIP(t, objs, ipprotoTCP, 443, vip, testUSID)
-			pkt := buildL4Packet(t, ipprotoTCP, vip, netip.MustParseAddr("2001:db8:ffff::1"), 41000, 443, nil)
-			return key, pkt, ipprotoIPv6Encap
-		}},
-		{name: "IPv4 VIP", build: func(t *testing.T, objs *EdgedsrObjects) (EdgedsrVipKey, []byte, int) {
-			key := putIPv4VIP(t, objs, ipprotoTCP, 443, testVIP4, testUSID)
-			pkt := buildIPv4Packet(t, ipprotoTCP, testVIP4, testClient4, 41000, 443, nil, ip4Opts{})
-			return key, pkt, ipprotoIPIP
-		}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
+// testLocalSID is a backend uSID on this node: End.DT46 (0xE), argument
+// 0x1a5, backend slot 7.
+var testLocalSID = netip.MustParseAddr("fc00:1:2:3:e1a5:7::")
+
+// xdpMd is struct xdp_md, the context BPF_PROG_TEST_RUN takes and returns.
+type xdpMd struct {
+	Data           uint32
+	DataEnd        uint32
+	DataMeta       uint32
+	IngressIfindex uint32
+	RxQueueIndex   uint32
+	EgressIfindex  uint32
+}
+
+// runLBWithMeta runs edge_lb and returns its verdict, the metadata it left in
+// front of the packet, and the packet.
+func runLBWithMeta(t *testing.T, objs *EdgedsrObjects, pkt []byte) (uint32, []byte, []byte) {
+	t.Helper()
+	out := make([]byte, len(pkt)+256)
+	var ctxOut xdpMd
+	ret, err := objs.EdgeLb.Run(&ebpf.RunOptions{
+		Data:       pkt,
+		DataOut:    out,
+		Context:    xdpMd{DataEnd: uint32(len(pkt))}, //nolint:gosec // a test frame
+		ContextOut: &ctxOut,
+	})
+	if err != nil {
+		t.Fatalf("edge_lb test-run: %v", err)
+	}
+	// The kernel copies the frame out from data_meta; ctx_out.data is the
+	// metadata's length and ctx_out.data_end the frame's end.
+	if ctxOut.Data > ctxOut.DataEnd || int(ctxOut.DataEnd) > len(out) {
+		t.Fatalf("test-run context out of range: %+v", ctxOut)
+	}
+	return ret, out[:ctxOut.Data], out[ctxOut.Data:ctxOut.DataEnd]
+}
+
+func putLocal(t *testing.T, objs *EdgedsrObjects, sid netip.Addr, tap uint32) {
+	t.Helper()
+	if err := objs.EdgeLocalTable.Put(EdgedsrEdgeLocalKey{Usid: sid.As16()},
+		EdgedsrEdgeLocalValue{TapIfindex: tap, Generation: 1}); err != nil {
+		t.Fatalf("populate edge_local_table: %v", err)
+	}
+}
+
+func localHandoffs(t *testing.T, objs *EdgedsrObjects) uint64 {
+	t.Helper()
+	return sumPerCPU(t, objs.LocalHandoffs, 0)
+}
+
+type localCase struct {
+	name  string
+	proto uint8
+	vip   netip.Addr
+	pkt   func(t *testing.T, proto uint8, vip netip.Addr) []byte
+}
+
+func localCases() []localCase {
+	v6 := func(t *testing.T, proto uint8, vip netip.Addr) []byte {
+		return buildL4Packet(t, proto, vip, netip.MustParseAddr("2001:db8:ffff::1"), 41000, 443, []byte("hello"))
+	}
+	v4 := func(t *testing.T, proto uint8, vip netip.Addr) []byte {
+		return buildIPv4Packet(t, proto, vip, testClient4, 41000, 443, []byte("hello"), ip4Opts{fragOff: ipDF})
+	}
+	return []localCase{
+		{"ipv6/tcp", ipprotoTCP, netip.MustParseAddr("2001:db8::100"), v6},
+		{"ipv6/udp", ipprotoUDP, netip.MustParseAddr("2001:db8::100"), v6},
+		{"ipv4/tcp", ipprotoTCP, testVIP4, v4},
+		{"ipv4/udp", ipprotoUDP, testVIP4, v4},
+	}
+}
+
+// TestEdgeLB_LocalBackendIsHandedToWorker covers a backend this node serves
+// through Worker's Local local.tap handoff: the packet is passed to the kernel
+// unchanged, behind GLM2 metadata naming the backend's TAP and uSID, and
+// counted as a handoff rather than a drop.
+func TestEdgeLB_LocalBackendIsHandedToWorker(t *testing.T) {
+	for _, tc := range localCases() {
+		t.Run(tc.name, func(t *testing.T) {
 			requireRoot(t)
 			objs := loadObjects(t)
-			installChainStub(t, objs, roleGatewayLB|roleEgress)
-			key, pkt, nexthdr := tt.build(t, objs)
-			if err := objs.EncapConfigTable.Put(uint32(0), EdgedsrEncapConfig{EncapSrc: localEncap.As16()}); err != nil {
-				t.Fatalf("populate encap_config_table: %v", err)
-			}
+			key := putIPv4VIP(t, objs, tc.proto, 443, tc.vip, testLocalSID)
+			putLocal(t, objs, testLocalSID, 42)
 
-			ret, out := runLB(t, objs, pkt)
+			pkt := tc.pkt(t, tc.proto, tc.vip)
+			ret, meta, out := runLBWithMeta(t, objs, pkt)
 			if ret != xdpPass {
 				t.Fatalf("verdict = %d, want XDP_PASS (%d)", ret, xdpPass)
 			}
-			if len(out) < ethLen+ip6Len {
-				t.Fatalf("output is %d bytes, too short for Ethernet and an outer IPv6 header", len(out))
+			if len(meta) != localMetaLen {
+				t.Fatalf("metadata is %d bytes, want %d", len(meta), localMetaLen)
 			}
-			if !bytes.Equal(out[:12], pkt[:12]) {
-				t.Errorf("MAC addresses = % x, want the arriving frame's % x", out[:12], pkt[:12])
+			if got := binary.NativeEndian.Uint32(meta[0:4]); got != localMetaMagicV2 {
+				t.Errorf("metadata magic = %#x, want GLM2 %#x", got, localMetaMagicV2)
 			}
-			if got := binary.BigEndian.Uint16(out[12:14]); got != 0x86DD {
-				t.Errorf("EtherType = %#04x, want IPv6", got)
+			if got := binary.NativeEndian.Uint32(meta[4:8]); got != 42 {
+				t.Errorf("metadata tap_ifindex = %d, want 42", got)
 			}
-			if got := out[ethLen+6]; got != byte(nexthdr) {
-				t.Errorf("outer next header = %d, want %d", got, nexthdr)
+			if got := netip.AddrFrom16([16]byte(meta[8:24])); got != testLocalSID {
+				t.Errorf("metadata backend_sid = %v, want %v", got, testLocalSID)
 			}
-			if got := netip.AddrFrom16([16]byte(out[ethLen+8 : ethLen+24])); got != localEncap {
-				t.Errorf("outer source = %v, want the encapsulation source %v", got, localEncap)
+			if string(out) != string(pkt) {
+				t.Errorf("packet was modified:\n got % x\nwant % x", out, pkt)
 			}
-			if got := netip.AddrFrom16([16]byte(out[ethLen+24 : ethLen+40])); got != testUSID {
-				t.Errorf("outer destination = %v, want the backend's uSID %v", got, testUSID)
-			}
-			if !bytes.Equal(out[ethLen+ip6Len:], pkt[ethLen:]) {
-				t.Errorf("inner packet changed:\n got: % x\nwant: % x", out[ethLen+ip6Len:], pkt[ethLen:])
-			}
-
-			if got := sumPerCPU(t, objs.LocalDeliveries, 0); got != 1 {
-				t.Errorf("local_deliveries = %d, want 1", got)
-			}
-			if got := sumPerCPU(t, objs.NeighFallbacks, 0); got != 0 {
-				t.Errorf("neigh_fallbacks = %d, want 0", got)
-			}
-			if got := sumPerCPU(t, objs.DropReasons, DropReasonFibUnreachable); got != 0 {
-				t.Errorf("drop_reasons[fib_unreachable] = %d, want 0", got)
+			if got := localHandoffs(t, objs); got != 1 {
+				t.Errorf("local_handoffs = %d, want 1", got)
 			}
 			var stats EdgedsrVipStatsValue
 			if err := objs.VipStatsTable.Lookup(key, &stats); err != nil {
 				t.Fatalf("lookup vip_stats_table: %v", err)
 			}
 			if stats.Packets != 1 || stats.DroppedPackets != 0 {
-				t.Errorf("vip stats packets/dropped = %d/%d, want 1/0", stats.Packets, stats.DroppedPackets)
+				t.Errorf("vip_stats packets/dropped = %d/%d, want 1/0", stats.Packets, stats.DroppedPackets)
 			}
 		})
 	}
 }
 
-// TestEdgeLB_RemoteBackendIsNotLocal covers the same backend seen from a
-// gateway on another node: an encapsulation source whose Node ID differs
-// takes the FIB lookup as before. With no route to the uSID that lookup
-// fails, so the packet is a counted drop and never a local delivery.
-func TestEdgeLB_RemoteBackendIsNotLocal(t *testing.T) {
-	requireRoot(t)
-	objs := loadObjects(t)
-	installChainStub(t, objs, roleGatewayLB|roleEgress)
-	vip := netip.MustParseAddr("2001:db8::100")
-	putIPv4VIP(t, objs, ipprotoTCP, 443, vip, testUSID)
-	pkt := buildL4Packet(t, ipprotoTCP, vip, netip.MustParseAddr("2001:db8:ffff::1"), 41000, 443, nil)
+// TestEdgeLB_LocalBackendNotReadyIsDropped covers a Local backend whose
+// handoff is not Ready (TAP 0): a counted drop, never encapsulated, since a
+// Local backend has no fabric path.
+func TestEdgeLB_LocalBackendNotReadyIsDropped(t *testing.T) {
+	for _, tc := range localCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			requireRoot(t)
+			objs := loadObjects(t)
+			key := putIPv4VIP(t, objs, tc.proto, 443, tc.vip, testLocalSID)
+			putLocal(t, objs, testLocalSID, 0)
 
-	ret, _ := runLB(t, objs, pkt)
-	if ret == xdpPass {
-		t.Fatalf("verdict = XDP_PASS, want the remote backend to take the FIB lookup")
-	}
-	if got := sumPerCPU(t, objs.LocalDeliveries, 0); got != 0 {
-		t.Errorf("local_deliveries = %d, want 0", got)
+			ret, meta, _ := runLBWithMeta(t, objs, tc.pkt(t, tc.proto, tc.vip))
+			if ret != xdpDrop {
+				t.Fatalf("verdict = %d, want XDP_DROP (%d)", ret, xdpDrop)
+			}
+			if len(meta) != 0 {
+				t.Errorf("a dropped packet carries %d bytes of metadata", len(meta))
+			}
+			if got := sumPerCPU(t, objs.DropReasons, DropReasonLocalUnavailable); got != 1 {
+				t.Errorf("drop_reasons[local_unavailable] = %d, want 1", got)
+			}
+			if got := localHandoffs(t, objs); got != 0 {
+				t.Errorf("local_handoffs = %d, want 0", got)
+			}
+			var stats EdgedsrVipStatsValue
+			if err := objs.VipStatsTable.Lookup(key, &stats); err != nil {
+				t.Fatalf("lookup vip_stats_table: %v", err)
+			}
+			if stats.Packets != 1 || stats.DroppedPackets != 1 {
+				t.Errorf("vip_stats packets/dropped = %d/%d, want 1/1", stats.Packets, stats.DroppedPackets)
+			}
+		})
 	}
 }
 
-// TestEdgeLB_LocalComparisonWidth pins backend_is_local to exactly the first
-// 64 bits. testUSID is fc00:1:2::a1b2. An encapsulation source that shares its
-// first 48 bits but differs in bits 48 to 63 is another node and takes the FIB
-// lookup; one that differs only from bit 64 on, the first bit past the Node
-// ID, is this node and is delivered locally.
-func TestEdgeLB_LocalComparisonWidth(t *testing.T) {
-	for _, tt := range []struct {
-		name  string
-		encap netip.Addr
-		local bool
-	}{
-		{name: "differs in bits 48 to 63", encap: netip.MustParseAddr("fc00:1:2:1::1"), local: false},
-		{name: "differs from bit 64", encap: netip.MustParseAddr("fc00:1:2:0:8000::1"), local: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
+// TestEdgeLB_RemoteBackendStillEncapsulated covers a backend with no
+// edge_local_table row while another backend has one: it is encapsulated as
+// before, with no metadata and no handoff counted.
+func TestEdgeLB_RemoteBackendStillEncapsulated(t *testing.T) {
+	for _, tc := range localCases() {
+		t.Run(tc.name, func(t *testing.T) {
 			requireRoot(t)
+			narrowFabric4(t, []netip.Addr{testUSID})
 			objs := loadObjects(t)
-			installChainStub(t, objs, roleGatewayLB|roleEgress)
-			vip := netip.MustParseAddr("2001:db8::100")
-			putIPv4VIP(t, objs, ipprotoTCP, 443, vip, testUSID)
-			if err := objs.EncapConfigTable.Put(uint32(0), EdgedsrEncapConfig{EncapSrc: tt.encap.As16()}); err != nil {
-				t.Fatalf("populate encap_config_table: %v", err)
-			}
-			pkt := buildL4Packet(t, ipprotoTCP, vip, netip.MustParseAddr("2001:db8:ffff::1"), 41000, 443, nil)
+			putIPv4VIP(t, objs, tc.proto, 443, tc.vip, testUSID)
+			putLocal(t, objs, testLocalSID, 42)
 
-			ret, _ := runLB(t, objs, pkt)
-			if got := ret == xdpPass; got != tt.local {
-				t.Errorf("XDP_PASS = %v (verdict %d), want %v", got, ret, tt.local)
+			pkt := tc.pkt(t, tc.proto, tc.vip)
+			ret, meta, out := runLBWithMeta(t, objs, pkt)
+			if ret != xdpRedirect {
+				t.Fatalf("verdict = %d, want XDP_REDIRECT (%d)", ret, xdpRedirect)
 			}
-			want := uint64(0)
-			if tt.local {
-				want = 1
+			if len(meta) != 0 {
+				t.Errorf("an encapsulated packet carries %d bytes of metadata", len(meta))
 			}
-			if got := sumPerCPU(t, objs.LocalDeliveries, 0); got != want {
-				t.Errorf("local_deliveries = %d, want %d", got, want)
+			if tc.vip.Is4() {
+				assertIPv4Encapsulated(t, pkt, out, testUSID)
+			} else {
+				if len(out) != len(pkt)+ip6Len {
+					t.Fatalf("output is %d bytes, want %d", len(out), len(pkt)+ip6Len)
+				}
+				if got := addrAt(out[ethLen:], 24); got != testUSID {
+					t.Errorf("outer destination = %v, want %v", got, testUSID)
+				}
+				if string(out[ethLen+ip6Len:]) != string(pkt[ethLen:]) {
+					t.Error("inner packet was modified")
+				}
+			}
+			if got := localHandoffs(t, objs); got != 0 {
+				t.Errorf("local_handoffs = %d, want 0", got)
 			}
 		})
 	}

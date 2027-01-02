@@ -5,6 +5,7 @@ The fabric routing controller compiles typed BGP resources into immutable FRR re
 - [Process configuration](configuration.md): agent and controller options, defaults and environment variables.
 - [Operating through the API](operations.md): installation, source transitions, releases, recovery, topology rollout and ConfigMap retirement.
 - [Topology design](topology.md): endpoint records, generated sessions, ownership, cross-cell consistency, drain and remaining gaps.
+- [FRR constructs](constructs.md): each FRR line the importer and compiler cover, and the typed field it maps to.
 - [Routing metrics](../observability/routing.md): fleet, node activation, FRR and tenant router series.
 - [Node placement](../operations/node-labels.md): independent fabric and Galactic routing modes.
 

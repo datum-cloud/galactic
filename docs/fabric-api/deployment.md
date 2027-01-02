@@ -7,12 +7,11 @@ Install the opt-in looking glass in a cell. After installation, follow [verifica
 fabric-api has four runtime parts, all from one image,
 `ghcr.io/datum-cloud/fabric-api`:
 
-| Part    | Kind                                         | Where                      | What it does                                                                                                          |
-| ------- | -------------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| node    | Sidecar in the `fabric-router` DaemonSet pod | Every `fabric-router` node | Reads FRR over its vty sockets and sends ICMP probes; answers mTLS gRPC on the node's own address                     |
-| gateway | Deployment, 2 replicas, leader-elected       | One per cell               | Executes `FabricQuery` objects by fanning out to the node sidecars; serves the operator debug service                 |
-| certs   | DaemonSet `fabric-api-certs`                 | Every `fabric-router` node | Obtains the node's certificate from a csi-driver volume and copies it to the node for the sidecar; needs no API token |
-| janitor | CronJob                                      | One per cell               | Deletes expired `FabricQuery` copies the federation failed to delete                                                  |
+| Part    | Kind                                         | Where                      | What it does                                                                                                                                                  |
+| ------- | -------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| node    | Sidecar in the `fabric-router` DaemonSet pod | Every `fabric-router` node | Reads FRR over its vty sockets and sends ICMP probes; answers mTLS gRPC on the node's own address                                                             |
+| gateway | Deployment, 1 replica, leader-elected        | One per cell               | Executes `FabricQuery` objects by fanning out to the node sidecars; serves the operator debug service; deletes expired copies the federation failed to delete |
+| certs   | DaemonSet `fabric-api-certs`                 | Every `fabric-router` node | Obtains the node's certificate from a csi-driver volume and copies it to the node for the sidecar; needs no API token                                         |
 
 Everything is opt-in. `kubectl apply -k config/` does not deploy any of it, and
 the base `fabric-router` DaemonSet is unchanged unless you include the
@@ -28,7 +27,8 @@ None of these are created by this repository's manifests.
 2. **An `Issuer` named `fabric-api`** in `galactic-system`, backed by a dedicated
    per-cell fabric-api CA. Not a general cluster CA: trust is per cell. Infra owns
    it in production; the lab's stand-in is
-   `deploy/containerlab/resources/fabric-api/pki/pki.yaml`.
+   `deploy/containerlab/resources/fabric-api/pki/pki.yaml`, with a CA Secret that
+   `deploy/containerlab/scripts/deploy-fabric-api.sh` creates once per cell.
 3. **The `FabricQuery` CRD** (`fabricqueries.galactic.datumapis.com`). Infra owns
    its lifecycle in every cell. `config/fabric-api/crd/` is a copy for the lab and
    tests only; do not apply it where infra manages the CRD.
@@ -70,17 +70,18 @@ kubectl apply -k config/fabric-api/
 ```
 
 This applies only `serviceaccount.yaml` and `rbac.yaml`: the `fabric-api-gateway`
-and `fabric-api-janitor` ServiceAccounts, and their roles. It is safe and
+ServiceAccount and its roles. It is safe and
 idempotent in any cell.
 
-| Identity             | Scope             | Permissions                                                                                                  |
-| -------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `fabric-api-gateway` | Cluster           | `fabricqueries`: get, list, watch. `fabricqueries/status`: get, update, patch. `nodes`: get (node selectors) |
-| `fabric-api-gateway` | `galactic-system` | `pods`: get, list, watch. `leases`: get, list, watch, create, update, patch. `events`: create, patch         |
-| `fabric-api-janitor` | Cluster           | `fabricqueries`: list, delete                                                                                |
+| Identity             | Scope             | Permissions                                                                                                          |
+| -------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `fabric-api-gateway` | Cluster           | `fabricqueries`: get, list, watch, delete. `fabricqueries/status`: get, update, patch. `nodes`: get (node selectors) |
+| `fabric-api-gateway` | `galactic-system` | `pods`: get, list, watch. `leases`: get, list, watch, create, update, patch. `events`: create, patch                 |
 
-The gateway cannot edit a spec, create or delete a query, or touch FRR's
-ConfigMaps. Delete access is deliberately a separate identity.
+The gateway cannot edit a spec, create a query, or touch FRR's ConfigMaps. Its
+`delete` on `fabricqueries` is cluster-wide, so it can delete any `FabricQuery` in
+the cell; it uses that only for queries past retention plus grace, with a UID
+precondition. See [Cleanup](configuration.md#cleanup).
 
 ### Step 2: per-cell ConfigMap
 
@@ -110,10 +111,12 @@ container in the `fabric-router` pod. Container environment is fixed at start, s
 creating the ConfigMap after the Component is rolled out means recreating the
 pods, which restarts FRR. Create it first.
 
-### Step 3: the gateway and janitor
+### Step 3: the gateway
 
-`config/fabric-api/base/` holds the gateway Deployment, its ClusterIP Service, a
-PodDisruptionBudget (`minAvailable: 1`) and the janitor CronJob. It is not applied
+`config/fabric-api/base/` holds the gateway Deployment, its ClusterIP Service. The gateway runs one replica: while its pod restarts or is
+rescheduled, operator debug calls fail until it is ready, probes stop for the 125 second recovery hold when aggregate budgets are on, and `FabricQuery` work resumes
+from the API objects. Leader election stays on, so a rollout that briefly runs two pods
+still elects one leader. It is not applied
 by anything by default because it needs per-cell values: the ConfigMap above and
 the cell name in the gateway certificate's URI SAN. Instantiate it from a per-cell
 overlay (compare `deploy/containerlab/resources/fabric-api/gateway/dfw/`):
@@ -218,7 +221,7 @@ read-only root filesystem, 5m CPU and 16Mi memory requested and a 64Mi limit.
 In `deploy/containerlab/`: `task build:fabric-api` builds the image,
 `task deploy:cert-manager` installs cert-manager and the csi-driver in every
 cluster (the csi-driver must run on every fabric node before `deploy:fabric`), and `task deploy:fabric-api` installs the CRD copy, RBAC, a stand-in PKI,
-the gateway and the janitor. `task deploy` does all of them in the right order
+and the gateway. `task deploy` does all of them in the right order
 (`deploy:cert-manager` before `deploy:fabric`, `deploy:fabric-api` last). In the
 lab each site is one cell whose cell, site and member cluster name are all the site
 name. Each site's fabric-router overlay creates that site's `fabric-api`

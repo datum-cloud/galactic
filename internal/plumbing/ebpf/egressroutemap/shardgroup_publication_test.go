@@ -182,7 +182,7 @@ func TestGroupPublication_ConcurrentSwapsStayCoherent(t *testing.T) {
 	a, b := shardSID(0x21), shardSID(0x22)
 	// Each shard's next hop names it: its MACs end in its Node-ID byte.
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(sid net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		addr, _ := netip.AddrFromSlice(sid)
 		id, _ := uformat.NodeID(addr.Unmap())
 		return 1, net.HardwareAddr{0xAA, 0, 0, 0, 0, byte(id)}, net.HardwareAddr{0xBB, 0, 0, 0, 0, byte(id)}, nil

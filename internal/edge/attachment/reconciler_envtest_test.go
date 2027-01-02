@@ -387,8 +387,9 @@ func TestAdmitAndAllocate(t *testing.T) {
 	}
 }
 
-// TestOrphanedAllocationIsReclaimed removes an attachment's finalizer by
-// hand: its allocation is reclaimed the next time the service allocates.
+// TestOrphanedAllocationIsReclaimed deletes an attachment and removes its
+// finalizer by hand: its allocation is reclaimed the next time the service
+// allocates.
 func TestOrphanedAllocationIsReclaimed(t *testing.T) {
 	f := startFixture(t)
 	ctx := context.Background()
@@ -399,11 +400,14 @@ func TestOrphanedAllocationIsReclaimed(t *testing.T) {
 		f.waitCondition(name, galacticv1alpha1.EdgeAttachmentAllocated, metav1.ConditionTrue, "")
 	}
 	orphan := f.get("a2")
-	orphan.Finalizers = nil
-	if err := f.admin.Update(ctx, orphan); err != nil {
+	if err := f.admin.Delete(ctx, orphan); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.admin.Delete(ctx, orphan); err != nil {
+	// Delete first so reconciliation sees a deletion timestamp and cannot
+	// restore the finalizer before this update removes it.
+	orphan = f.get("a2")
+	orphan.Finalizers = nil
+	if err := f.admin.Update(ctx, orphan); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "a2 gone", func() bool { return f.get("a2") == nil })

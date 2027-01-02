@@ -4,18 +4,18 @@ These references describe the Kubernetes resources served as
 `galactic.datumapis.com/v1alpha1`. The source packages separate ownership and
 implementation; they do not create separate API groups.
 
-| Reference                                  | Resources                                                                                      | Source package          |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------- | ----------------------- |
-| [Cloud](cloud.md)                          | VPC, VPCAttachment, NetworkFabricIdentity                                                      | `api/cloud/v1alpha1`    |
-| [Routing](network-bgp.md)                  | BGP configuration, prefix lists, fabric topology, revisions, deployments and release controls  | `api/network/v1alpha1`  |
-| [Gateway and services](network-gateway.md) | NetworkGateway, NetworkService, NetworkEgressPolicy, EgressShard and private-service resources | `api/network/v1alpha1`  |
-| [Policy and Edge](galactic.md)             | TrafficPolicy, TrafficPolicyBinding and Galactic Edge resources                                | `api/v1alpha1`          |
+| Reference                                  | Resources                                                                                          | Source package         |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------- | ---------------------- |
+| [Cloud](cloud.md)                          | VPC, VPCAttachment, NetworkFabricIdentity                                                          | `api/cloud/v1alpha1`   |
+| [Routing](network-bgp.md)                  | BGP configuration, prefix lists, fabric topology, revisions, deployments and release controls      | `api/network/v1alpha1` |
+| [Gateway and services](network-gateway.md) | NetworkGateway, NetworkService, NetworkEgressPolicy, EgressExitRule, EgressShard, private services | `api/network/v1alpha1` |
+| [Policy and Edge](galactic.md)             | TrafficPolicy, TrafficPolicyBinding and Galactic Edge resources                                    | `api/v1alpha1`         |
 
 The [FabricQuery reference](../fabric-api/api.md) is a maintained explanation
 of diagnostic requests and results. Its source is `internal/fabric/api/v1alpha1`;
 it is separate from these generated references.
 
-For operating procedures, begin at the [documentation index](../README.md).
+For operating procedures, begin at the [documentation index](../README.md). To run `EgressExitRule`, follow the [dedicated egress guide](../nat/dedicated-egress.md).
 An API field's presence does not imply that its controller is deployed or that
 its feature is enabled. Follow the corresponding component's deployment and
 rollout guide.

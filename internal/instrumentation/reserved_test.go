@@ -6,9 +6,12 @@ package instrumentation
 
 import (
 	"go/ast"
+	"go/build"
 	"go/constant"
+	"go/token"
 	"go/types"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"go.miloapis.com/instrumentation/labels"
@@ -26,11 +29,19 @@ import (
 // any other way fails the test, since its names can't be checked. Conversions
 // such as []string(nil) are followed too.
 func TestCustomCollectorLabels(t *testing.T) {
+	// Type-checking a package needs its dependencies' export data, which the
+	// go command compiles. Build with the test binary's own flags so those
+	// builds come from the cache the test run has already filled.
+	var buildFlags []string
+	if raceEnabled {
+		buildFlags = []string{"-race"}
+	}
 	pkgs, err := packages.Load(&packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes |
 			packages.NeedTypesInfo,
-		Dir: moduleRoot,
-	}, modulePath+"/...")
+		Dir:        moduleRoot,
+		BuildFlags: buildFlags,
+	}, descriptorPackages(t, moduleRoot)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +96,53 @@ func TestCustomCollectorLabels(t *testing.T) {
 	if descs == 0 {
 		t.Fatal("found no prometheus.NewDesc calls; the search is broken")
 	}
+}
+
+// descriptorPackages returns the import paths of the packages under the
+// module at root that call prometheus.NewDesc. Only those can declare a
+// descriptor, so loading and type-checking the rest of the module would add
+// nothing but time. A cheap syntax scan finds them on every run, so a package
+// added later is picked up without a list to maintain.
+//
+// A variable that a descriptor's labels come from is resolved only from the
+// packages returned here, so one reassigned from a package with no NewDesc
+// call is not seen as reassigned. The resolver already fails any descriptor
+// whose names it cannot resolve statically.
+//
+// The scan matches pkg.NewDesc through the file's imports, which is enough
+// because TestNoMetricsOutsideLibrary rejects a dot import of prometheus. It
+// evaluates build constraints for the default build context, so tags passed
+// only to the go command are not seen.
+func descriptorPackages(t *testing.T, root string) []string {
+	t.Helper()
+	seen := map[string]bool{}
+	var out []string
+	fset := token.NewFileSet()
+	walkTree(t, root, func(rel string, f *ast.File) {
+		// A package whose files this platform excludes is not loadable by
+		// name, and the module-wide pattern skipped it too.
+		file := fset.Position(f.Package).Filename
+		if ok, err := build.Default.MatchFile(filepath.Dir(file), filepath.Base(file)); err != nil || !ok {
+			return
+		}
+		dir := filepath.ToSlash(filepath.Dir(rel))
+		path := modulePath
+		if dir != "." {
+			path += "/" + dir
+		}
+		if seen[path] {
+			return
+		}
+		for _, sel := range selectors(f, promPath) {
+			if sel.Sel.Name == "NewDesc" {
+				seen[path] = true
+				out = append(out, path)
+				return
+			}
+		}
+	}, fset)
+	slices.Sort(out)
+	return out
 }
 
 // resolver evaluates label name expressions to their string values.

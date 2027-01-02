@@ -31,6 +31,10 @@ const (
 	// connectip.ErrReleasePending: the connector reconnected before its
 	// previous authorization was released. It is routine, not a failure.
 	admitReleasePending = "release_pending"
+	// admitLimited and admitTokenInUse are the Authorizer's
+	// connectip.ErrLimited and connectip.ErrTokenInUse. Neither is a failure.
+	admitLimited    = "limited"
+	admitTokenInUse = "token_in_use"
 	// admitInvalidGrant is a grant that fails validation.
 	admitInvalidGrant = "invalid_grant"
 	// admitNoLease is an instance that holds no lease.
@@ -76,6 +80,12 @@ const (
 	prepFailed = "failed"
 	// prepCancelled is a client that went away, or Shutdown.
 	prepCancelled = "cancelled"
+)
+
+// Outcomes of the wait for a request's route to be published.
+const (
+	publicationPublished = "published"
+	publicationTimedOut  = "timed_out"
 )
 
 // observePreparation records a preparation that began at start and ended
@@ -153,6 +163,7 @@ const (
 	reasonAttachmentReprogrammed = "attachment reprogrammed"
 	reasonNotReady               = "Ready not reported"
 	reasonIdle                   = "idle"
+	reasonAbandoned              = "admission abandoned"
 	reasonShuttingDown           = "shutting down"
 )
 
@@ -178,6 +189,7 @@ var endReasons = map[string]string{
 	reasonAttachmentReprogrammed: endAttachmentUnprogrammed,
 	reasonNotReady:               endAttachmentClosed,
 	reasonIdle:                   endAttachmentClosed,
+	reasonAbandoned:              endAttachmentClosed,
 	reasonShuttingDown:           endAttachmentClosed,
 }
 
@@ -241,6 +253,12 @@ var (
 			"failed or cancelled.",
 		Buckets: []float64{.01, .05, .1, .25, .5, 1, 2, 3, 5, 10, 15, 20, 30, 45},
 	}, []string{labels.Outcome})
+	publicationDuration = metrics.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "galactic_masque_publication_duration_seconds",
+		Help: "Time from a request's admission to its route being published, or to the hold on its first " +
+			"packets timing out.",
+		Buckets: []float64{.01, .025, .05, .1, .15, .25, .5, .75, 1},
+	}, []string{labels.Outcome})
 	retireFailures = metrics.NewCounter(prometheus.CounterOpts{
 		Name: "galactic_masque_retire_failures_total",
 		Help: "Grant retirements that failed.",
@@ -256,6 +274,8 @@ var (
 		"Open MASQUE requests, by state: admitted, programmed or forwarding.", []string{labelState}, nil)
 	leaseHeldDesc = prometheus.NewDesc("galactic_masque_lease_held",
 		"1 while the provider instance holds a valid lease, otherwise 0.", nil, nil)
+	routesFinishingDesc = prometheus.NewDesc("galactic_masque_routes_finishing",
+		"Routes of ended workload sessions still being cleaned up.", nil, nil)
 )
 
 // live holds the started adapters the collector reads; a process runs one,
@@ -285,11 +305,12 @@ type collector struct{}
 func (collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- requestsDesc
 	ch <- leaseHeldDesc
+	ch <- routesFinishingDesc
 }
 
 func (collector) Collect(ch chan<- prometheus.Metric) {
 	counts := map[string]int{stateAdmitted: 0, stateProgrammed: 0, stateForwarding: 0}
-	held := 0
+	held, finishing := 0, 0
 	live.Lock()
 	for a := range live.adapters {
 		if _, ok := a.heldLease(); ok {
@@ -299,6 +320,11 @@ func (collector) Collect(ch chan<- prometheus.Metric) {
 		for _, s := range a.sessions {
 			counts[s.state()]++
 		}
+		for _, r := range a.routes {
+			if r.finish.on {
+				finishing++
+			}
+		}
 		a.mu.Unlock()
 	}
 	live.Unlock()
@@ -306,6 +332,7 @@ func (collector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(requestsDesc, prometheus.GaugeValue, float64(n), state)
 	}
 	ch <- prometheus.MustNewConstMetric(leaseHeldDesc, prometheus.GaugeValue, float64(min(held, 1)))
+	ch <- prometheus.MustNewConstMetric(routesFinishingDesc, prometheus.GaugeValue, float64(finishing))
 }
 
 // state returns the request's state. The caller holds Adapter.mu.

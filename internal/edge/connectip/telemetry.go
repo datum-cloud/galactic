@@ -49,7 +49,8 @@ const (
 	outcomeUnauthenticated = "unauthenticated"
 	// outcomeForbidden is a credential Admission denies the requested VPC.
 	outcomeForbidden = "forbidden"
-	// outcomeLimited is a request over a session or admission cap.
+	// outcomeLimited is a request over a session or admission cap, or
+	// Admission refusing with ErrLimited.
 	outcomeLimited = "limited"
 	// outcomeUnavailable is a closing server, or Admission failing for any
 	// reason but authentication and authorization.
@@ -57,6 +58,8 @@ const (
 	// outcomeReleasePending is Admission refusing with ErrReleasePending:
 	// the connector's previous admission is still being released.
 	outcomeReleasePending = "release_pending"
+	// outcomeTokenInUse is Admission refusing with ErrTokenInUse.
+	outcomeTokenInUse = "token_in_use"
 	// outcomeInvalidGrant is an admitted request whose lease is missing or
 	// fails the grant checks.
 	outcomeInvalidGrant = "invalid_grant"
@@ -78,6 +81,14 @@ const (
 const (
 	connReasonTotal     = "max_connections"
 	connReasonPerSource = "max_connections_per_source"
+)
+
+// The server's own caps, the reason label of capRefusals. A credential's own
+// caps are not among them, so one busy client counts under none.
+const (
+	capSessions   = "sessions"
+	capAdmissions = "admissions"
+	capProbes     = "probes"
 )
 
 // Tunnel end causes, the cause label of tunnelEnds. When several apply, the
@@ -128,6 +139,10 @@ var (
 		Name: "galactic_connectip_connections_rejected_total",
 		Help: "Connections closed for exceeding a connection cap, by transport and reason.",
 	}, []string{labelTransport, labels.Reason})
+	capRefusals = metrics.NewCounterVec(prometheus.CounterOpts{
+		Name: "galactic_connectip_cap_refusals_total",
+		Help: "Requests refused because the whole server is at a cap, by reason.",
+	}, []string{labels.Reason})
 	admissionsInProgress = metrics.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "galactic_connectip_admissions",
 		Help: "Requests waiting on Admission.Admit, by transport.",

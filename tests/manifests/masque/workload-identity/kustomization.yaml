@@ -1,0 +1,7 @@
+# The provider admitting workload identity tokens beside the grant
+# authority's credentials, with its read access to the networks'
+# configurations and pools.
+resources:
+  - ../../../../config/masque/provider
+components:
+  - ../../../../config/masque/provider/components/workload-identity

@@ -382,6 +382,25 @@ func (s *BGPPeerStatus) updatePeerConditions(state BGPPeerState, gen int64, idle
 	meta.SetStatusCondition(&s.Conditions, ready)
 }
 
+// RefersToRouter reports whether the peer names router in routerRef, in the
+// same namespace. A routerSelector does not count: the fabric compiler
+// configures a classed router's peers by routerRef only, so a selector peer
+// is never in FRR for that router.
+func (p *BGPPeer) RefersToRouter(router *BGPRouter) bool {
+	return p.Namespace == router.Namespace && p.Spec.RouterRef != nil && p.Spec.RouterRef.Name == router.Name
+}
+
+// SetSessionState records the BGP FSM state and the matching Ready condition.
+// It is the one definition of how a session state maps to Ready, shared by
+// every writer of peer status: Ready is True only when the session is
+// Established, and False with the state as the reason otherwise (Idle uses
+// idleReason).
+func (s *BGPPeerStatus) SetSessionState(state BGPPeerState, gen int64, idleReason string) {
+	s.SessionState = state
+	s.ObservedGeneration = gen
+	s.updatePeerConditions(state, gen, idleReason)
+}
+
 // SetAcceptedCondition updates (or creates) the Accepted condition.
 // Call this after validating and accepting the peer spec into the runtime.
 func (s *BGPPeerStatus) SetAcceptedCondition(accepted bool, gen int64, reason, message string) {

@@ -17,8 +17,8 @@
 // Each request supplies exactly one bearer credential and one Galactic-VPC
 // header. Admit's context carries the host the request was sent to
 // (RequestHostFromContext), for credentials bound to one gateway hostname.
-// Admission authenticates and authorizes the request, returning an
-// exclusive connector /96 lease on a programmed gVPC attachment. The server
+// Admission authenticates and authorizes the request, returning an exclusive
+// lease of the session's prefix on a programmed gVPC attachment. The server
 // validates the grant before opening its packet backend or accepting the tunnel.
 // Invalid credentials produce 401, denied gVPC access 403, and unavailable
 // authority or a path that does not acknowledge an inner MTU probe 503. The
@@ -49,8 +49,8 @@
 // within 5 seconds ends that request, so a client that stops reading cannot
 // hold its session or another one.
 //
-// ADDRESS_ASSIGN communicates the delegated /96 and ROUTE_ADVERTISEMENT the
-// authorized destinations. Clients may use addresses throughout the /96,
+// ADDRESS_ASSIGN communicates the session's prefix and ROUTE_ADVERTISEMENT the
+// authorized destinations. Clients may use addresses throughout the prefix,
 // including subdivisions. Source checks reject addresses outside that prefix;
 // reverse delivery is restricted to it. TUN demultiplexing uses the delegated
 // prefix within one gVPC, allowing overlapping addresses across gVPCs.

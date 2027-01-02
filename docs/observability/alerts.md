@@ -7,8 +7,8 @@ unit-tested with `task test:alerts`) covers routing, fabric routing through
 the API, the NAT session table
 and ports, the egress shards' state, drop ratio and uplinks, the compute
 nodes' egress shard groups, the fabric-api looking glass, the Galactic
-Edge foundation, the MASQUE connector's provider pods and running
-instances' VPC attachments. Every alert
+Edge foundation, the MASQUE connector's provider pods and grant
+authority, and running instances' VPC attachments. Every alert
 carries `service: galactic`, `team: connect` and a `runbook_url`.
 
 | Alert                                     | Fires when                                                                  | For   | Severity   |
@@ -20,6 +20,7 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | FabricRouterExporterCollectorFailing      | `frr_collector_up == 0`                                                     | 10m   | warning    |
 | FabricRouterMetricsDown                   | `fabric-router` scrape down                                                 | 5m    | warning    |
 | FabricBGPMappedNextHop                    | `fabric_router_bgp_mapped_nexthop == 1`                                     | 15m   | critical   |
+| FabricBGPUnboundSession                   | `fabric_router_bgp_unbound_session == 1`                                    | 15m   | critical   |
 | FabricBGPRoutesNotInstalled               | `fabric_router_bgp_uninstalled_routes > 0`                                  | 10m   | warning    |
 | FabricConnectedRouteMissing               | `fabric_router_connected_routes_missing > 0`                                | 5m    | critical   |
 | FabricConfigAgentMetricsDown              | `fabric-config-agent` scrape down                                           | 5m    | warning    |
@@ -56,6 +57,9 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | GalacticNatPortsNearExhaustion            | busiest destination holds over half its port range                          | 10m   | warning    |
 | GalacticNatDispatchLeaseFailing           | more than two lease renewal errors in every 5-minute window                 | 5m    | warning    |
 | GalacticNatDispatchLeaseExpiring          | no successful lease renewal in 2 minutes                                    | 0     | critical   |
+| GalacticNatDedicatedFallbackShared        | `fallback_shared` event rate above zero on a shard                          | 30m   | warning    |
+| GalacticNatExitRuleNearBudget             | a dedicated egress rule holds 80% or more of its session budget             | 15m   | warning    |
+| GalacticNatExitRuleRefusing               | `galactic_nat_exit_rule_refused_total{reason="budget"}` rising for a rule   | 10m   | warning    |
 | GalacticNatMetricsDown                    | `galactic-nat` scrape down                                                  | 5m    | warning    |
 | GalacticEgressPoolEmpty                   | no active shard for a class while routes on the node name it                | 2m    | warning    |
 | GalacticEgressPoolBelowMinimum            | fewer active shards than `galactic_cni_egress_pool_min_active`              | 10m   | warning    |
@@ -83,6 +87,7 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | GalacticEdgeAttachmentNotProgrammed       | admitted and allocated attachments not programmed by their node             | 15m   | warning    |
 | GalacticEdgeServicePolicyUnresolved       | an `EdgeService`'s `TrafficPolicyResolved` is False                         | 10m   | warning    |
 | GalacticEdgeScopeLost                     | `galactic_edge_foundation_scopes_lost > 0`                                  | 5m    | warning    |
+| GalacticEdgeWorkerOwnedScopes             | `galactic_edge_foundation_scopes_worker_owned > 0`                          | 10m   | warning    |
 | GalacticEdgeCleanupFailing                | more than two cleanup failures in every 15-minute window                    | 15m   | warning    |
 | GalacticEdgeMTUExceedsUnderlay            | `--mtu` over a non-zero encapsulation limit, with or without attachments    | 10m   | warning    |
 | GalacticEdgeMetricsDown                   | `galactic-edge` or `galactic-controller` scrape down                        | 5m    | warning    |
@@ -90,8 +95,14 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | GalacticInstanceAttachmentStateIncomplete | a `galactic-controller` replica cannot list the kinds it compares           | 10m   | warning    |
 | GalacticInstanceAttachmentStateAbsent     | no `galactic-controller` exports the instance attachment state              | 15m   | warning    |
 | GalacticMasqueRequestsFailing             | over a quarter of 10+ requests in 30m fail on the provider's side           | 15m   | warning    |
+| GalacticMasqueTurnsClientsAway            | requests refused in every 5m window: the pod is at a cap of its own         | 15m   | warning    |
+| GalacticMasqueWorkloadsFull               | workloads refused in every 5m window: the pod is at its workload limit      | 15m   | warning    |
+| GalacticMasqueNearlyFull                  | the pod carries more than 48 requests, of 64 places                         | 15m   | warning    |
+| GalacticMasqueUpdateWontFit               | without one pod, the others would average more than 48 requests             | 1h    | warning    |
 | GalacticMasqueRouteClaimsFailing          | more than two refused or failed route claims in every 15m window            | 15m   | warning    |
 | GalacticMasqueLeaseNotHeld                | `galactic_masque_lease_held == 0`                                           | 5m    | warning    |
 | GalacticMasqueLeaseLost                   | the instance lost its Lease twice or more in an hour                        | 0     | warning    |
 | GalacticMasquePathMTUTooSmall             | over a quarter of 10+ probed requests in 30m cannot carry 1280 bytes        | 15m   | warning    |
 | GalacticMasqueMetricsDown                 | `masque-provider` scrape down                                               | 5m    | warning    |
+| GalacticMasqueLedgerFull                  | a cell's ledger allocations refused as full in every 5m window              | 15m   | warning    |
+| GalacticMasqueLedgerNearlyFull            | a cell's fullest ledger at 90% or more of its entry limit                   | 1h    | warning    |

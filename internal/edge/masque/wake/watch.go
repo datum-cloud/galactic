@@ -219,6 +219,12 @@ func (s *Set) run(ctx context.Context, w *Watch) {
 		if err != nil {
 			w.live.Store(false)
 			s.changed()
+			if refused == 0 && ctx.Err() == nil {
+				// Said once per run of refusals, not at each retry, so
+				// an unserved endpoint says why without filling the log.
+				slog.Warn("a watch was refused and is down; retrying with backoff",
+					"list", fmt.Sprintf("%T", w.List), "error", err)
+			}
 			if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
 				version = ""
 			}
@@ -232,10 +238,11 @@ func (s *Set) run(ctx context.Context, w *Watch) {
 			continue
 		}
 		refused = 0
-		if fresh || lapsed.Load() {
-			// Down for longer than its grace, the watch reports the state
-			// from where it resumed, but what a pass confirmed in between
-			// was not vouched for: a new run.
+		if fresh || lapsed.Load() || !w.live.Load() {
+			// Down for longer than its grace, or refused since it was
+			// last up, the watch reports the state from where it
+			// resumed, but what a pass confirmed in between was not
+			// vouched for: a new run.
 			w.gen.Add(1)
 			w.live.Store(true)
 			// The state at the start is reported as events, but the

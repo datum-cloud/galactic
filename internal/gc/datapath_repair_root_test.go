@@ -51,6 +51,7 @@ var rebuiltMaps = []string{
 	prog.UsidMapEgressRouteTable,
 	prog.UsidMapNodeSrcAddrTable,
 	prog.UsidMapPublicUplinkTable,
+	prog.UsidMapFabricUplinkTable,
 }
 
 // rootAttachment is one attachment the root test creates and registers

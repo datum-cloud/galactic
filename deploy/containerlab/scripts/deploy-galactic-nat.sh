@@ -50,18 +50,23 @@ delete_stale_shards() {
     done
 }
 
-for site in dfw sjc iad; do
+deploy_site() {
+  local site=$1
   node=$(control_plane "${site}")
   echo "Applying galactic-nat/${site} to ${node}..."
   delete_stale_shards "${node}"
   copy_to "${node}" galactic-nat
   copy_nat_config "${node}"
   apply_k "${node}" "/galactic/resources/galactic-nat/${site}/"
+  # GALACTIC_XDP_MODE from XDP_MODE, on the gateways too, so the two keep
+  # resolving one mode (lib.sh apply_xdp_mode).
+  apply_xdp_mode "${node}"
   docker exec "${node}" kubectl -n galactic-system rollout status daemonset galactic-nat
   # Rollout means attached, not translating: a shard turns ready before its
   # identity is programmed. Programmed is what a tenant's egress route needs.
   docker exec "${node}" kubectl -n galactic-system wait egressshard --all \
     --for=condition=Programmed --timeout=120s
-done
+}
+parallel_sites deploy_site dfw sjc iad
 
 echo "Done."

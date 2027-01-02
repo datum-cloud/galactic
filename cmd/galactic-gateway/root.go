@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.miloapis.com/instrumentation/metrics"
 	"google.golang.org/grpc"
 	grpchealth "google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -29,9 +31,11 @@ import (
 	"go.datum.net/galactic/internal/controller"
 	"go.datum.net/galactic/internal/edge/listener"
 	"go.datum.net/galactic/internal/gateway"
+	"go.datum.net/galactic/internal/gateway/localhandoff"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
 )
 
@@ -149,10 +153,14 @@ func runCmd(cfg *config.GatewayConfig) error {
 	// datapath's watch goroutine, possibly before setup returns, so it only
 	// nudges and followCoverage does the work.
 	coverageChanged := make(chan struct{}, 1)
+	var pathChanged atomic.Pointer[func()]
 	coverage := newDatapathCoverage(func() {
 		select {
 		case coverageChanged <- struct{}{}:
 		default:
+		}
+		if f := pathChanged.Load(); f != nil {
+			(*f)()
 		}
 	})
 	var gwDatapath gateway.Datapath = gateway.NoopDatapath{}
@@ -164,7 +172,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 	// locator answers whether edge_lb recognizes this node's own backends
 	// (encapSourceIsNodeLocator); it stays nil, never, with no datapath.
 	var locator *nodeLocatorCheck
-	publicInterface := cfg.PublicInterface
+	publicInterfaces := cfg.PublicInterfaces
 	// localDeliveryOn is GALACTIC_GATEWAY_LOCAL_DELIVERY: off, the gateway
 	// never reports local delivery, whatever the checks below answer.
 	localDeliveryOn := cfg.LocalDelivery
@@ -186,8 +194,8 @@ func runCmd(cfg *config.GatewayConfig) error {
 				return encapSourceIsNodeLocator(checkCtx, reader, nodeName, configured, encapSrc)
 			},
 		}
-		gwDatapath, err = setupGatewayDatapath(ctx, cfg.PublicInterface, cfg.InternalInterfaces, encapSrc,
-			cfg.XDPAttach, ipv4, coverage)
+		gwDatapath, err = setupGatewayDatapath(ctx, cfg.PublicInterfaces, cfg.InternalInterfaces, encapSrc,
+			xdpConfig{attach: cfg.XDPAttach, mode: cfg.XDPModeSetting}, ipv4, coverage)
 		if err != nil {
 			return fmt.Errorf("setup edge gateway eBPF datapath: %w", err)
 		}
@@ -196,7 +204,8 @@ func runCmd(cfg *config.GatewayConfig) error {
 		// is load-balanced here, but backend nodes can still send replies
 		// through it, which only edge_return lets past connection tracking.
 		turnOffDatapath(ctx, xdpdispatch.PinDir, xdpdispatch.SlotGatewayLB)
-		rp, err := setupReturnPath(ctx, cfg.InternalInterfaces, cfg.XDPAttach, ipv4, coverage)
+		rp, err := setupReturnPath(ctx, cfg.InternalInterfaces,
+			xdpConfig{attach: cfg.XDPAttach, mode: cfg.XDPModeSetting}, ipv4, coverage)
 		if err != nil {
 			return fmt.Errorf("setup edge gateway return path: %w", err)
 		}
@@ -206,6 +215,33 @@ func runCmd(cfg *config.GatewayConfig) error {
 		// this node's VIPs withdrawn, so no rule reaches this datapath.
 		turnOffDatapath(ctx, xdpdispatch.PinDir, xdpdispatch.SlotGatewayLB, xdpdispatch.SlotGatewayReturn)
 	}
+	// Backends on this node are handed to their TAPs through Galactic
+	// Worker when its socket is configured (internal/gateway/localhandoff).
+	// Without it, rows an earlier run left are removed, so those backends
+	// are encapsulated again rather than dropped.
+	var local *localhandoff.Manager
+	var pp *publicPath
+	if kdp, ok := gwDatapath.(*gateway.KernelDatapath); ok {
+		if cfg.WorkerSocket != "" {
+			local = localhandoff.New(nodeName, localhandoff.WorkerclientDial(cfg.WorkerSocket, cfg.WorkerTokenFile),
+				kdp.LocalTable(), func() {
+					if pp != nil {
+						pp.Changed()
+					}
+				})
+		} else if err := clearLocalTable(kdp.LocalTable()); err != nil {
+			return err
+		}
+	}
+	pp = newPublicPath(coverage, local)
+	nudge := pp.Changed
+	pathChanged.Store(&nudge)
+	go pp.Run(ctx)
+	metrics.MustRegister(&localCollector{local: local, path: pp})
+	if local != nil {
+		go local.Run(ctx)
+	}
+
 	// Only now is the datapath attached and its rule table reachable. Report
 	// serving from here on, not from process start.
 	healthSrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
@@ -231,11 +267,15 @@ func runCmd(cfg *config.GatewayConfig) error {
 		IPv4VIPs:      ipv4VIPs,
 		BackendHealth: backendHealth,
 		LocalDelivery: func() bool {
-			return localDeliveryOn && locator != nil && locator.holds() && usidIngressAttached(publicInterface)
+			return localDeliveryOn && locator != nil && locator.holds() &&
+				usidIngressAttachedToAll(publicInterfaces, usidIngressAttached)
 		},
 		// Forwarding follows need: on only once an IPv4 VIP is about to load.
 		EnsureIPv4Forwarding: ipv4.enable,
 		Scope:                scope,
+		LocalHandoff:         localHandoffOrNil(local),
+		PublicPath:           pp.Current,
+		LocalEvents:          pp.events,
 	}, &controller.NetworkServiceReconciler{
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
@@ -260,14 +300,14 @@ func runCmd(cfg *config.GatewayConfig) error {
 }
 
 // followCoverage keeps the readiness service SERVING only while coverage
-// reports no missing interface, until ctx is done: once at the start, then on
-// every nudge from changed.
+// reports no missing interface and no side breaking the transport contract,
+// until ctx is done: once at the start, then on every nudge from changed.
 func followCoverage(ctx context.Context, coverage *datapathCoverage, healthSrv *grpchealth.Server,
 	changed <-chan struct{},
 ) {
 	for {
 		status := grpc_health_v1.HealthCheckResponse_SERVING
-		if len(coverage.Missing()) > 0 {
+		if len(coverage.Missing()) > 0 || coverage.TransportInvalid() != nil {
 			status = grpc_health_v1.HealthCheckResponse_NOT_SERVING
 		}
 		healthSrv.SetServingStatus(config.GRPCReadinessService, status)
@@ -317,8 +357,11 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().IntP("grpc-health-port", "",
 		config.DefaultGatewayGRPCHealthPort,
 		"gRPC health check port")
+	cmd.Flags().StringP("gateway-public-interfaces", "", "",
+		"Comma-separated public/underlay-facing uplink interfaces for the edge DSR load-balancer datapath "+
+			"(this or --gateway-public-interface is required)")
 	cmd.Flags().StringP("gateway-public-interface", "", "",
-		"Public/underlay-facing uplink interface for the edge DSR load-balancer datapath (required)")
+		"One public/underlay-facing uplink interface; the one-entry form of --gateway-public-interfaces")
 	cmd.Flags().StringP("gateway-internal-interfaces", "", "",
 		"Comma-separated compute-facing interfaces whose VIP-sourced return traffic this node "+
 			"forwards before netfilter (optional; empty means this node carries no return traffic)")
@@ -328,6 +371,9 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().StringP("gateway-xdp-attach", "", config.GatewayXDPAttachDispatch,
 		"How the datapath reaches its interfaces' XDP hook: \"dispatch\" runs it from the node's shared, "+
 			"pinned XDP dispatcher, \"direct\" attaches it")
+	cmd.Flags().String(config.FlagXDPMode, xdpmode.SettingAutoValue,
+		"XDP attach mode for every Galactic XDP attachment on this host: \"auto\" decides from the NIC "+
+			"drivers, \"native\" or \"generic\" forces that mode; galactic-nat on the host must resolve the same")
 	cmd.Flags().Bool("gateway-datapath-enabled", true,
 		"Run the edge gateway datapath; false keeps the process up but attaches nothing and withdraws "+
 			"this node's VIP advertisements")
@@ -352,6 +398,11 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().String("gateway-project-vip-prefixes", "",
 		"Comma-separated prefixes the platform allocates load balancer addresses from; a project "+
 			"NetworkService with a VIP outside them is refused (required with --gateway-project-services)")
+	cmd.Flags().String("gateway-worker-socket", "",
+		"galactic-worker's socket. Set, backends on this node are handed to their TAPs through Worker's "+
+			"Local handoff instead of encapsulated toward; needs --gateway-xdp-attach=dispatch")
+	cmd.Flags().String("gateway-worker-token-file", "",
+		"The projected ServiceAccount token presented to galactic-worker (default: the workerclient default)")
 	cmd.Flags().Bool("build-info", false, "Print build information and exit")
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
 	logOpts.BindFlags(cmd.PersistentFlags())

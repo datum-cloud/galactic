@@ -6,8 +6,11 @@ package prog
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
@@ -190,6 +193,85 @@ func TestUsidIngress_TrafficPolicyDecidesOnceOnTap(t *testing.T) {
 	if awaitMarker(t, lab.tapFd, marker, quietWait, readTap) {
 		t.Error("tap, deny-all: frame was delivered")
 	}
+}
+
+// TestTpDeliver_HostPacketCarryingDecidedMarkIsDecided checks the decided
+// mark is not a pass on its own: a frame the host transmits to a tap with
+// that mark set through SO_MARK is decided by tp_deliver like any other host
+// packet, counted, and dropped when the policy denies it, while a frame
+// usid_ingress decided is still delivered and counted once.
+func TestTpDeliver_HostPacketCarryingDecidedMarkIsDecided(t *testing.T) {
+	lab := newRedirectLab(t)
+	lab.registerTap(t)
+	lab.tpState(t, true)
+	lab.tpIface(t, lab.tapIfindex)
+	tap, err := netlink.LinkByIndex(int(lab.tapIfindex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachEgress(t, tap, lab.objs.TpDeliver)
+
+	allowIPv4 := UsidTpEntry{Flags: tpFlagAllow | tpFlagFamily, Family: tpFamilyIPv4}
+	denyIPv4 := UsidTpEntry{Flags: tpFlagFamily, Family: tpFamilyIPv4}
+
+	lab.tpPublish(t, lab.tapIfindex, allowIPv4)
+	marker := lab.sendHostMarked(t, "host, marked, allow IPv4")
+	if !awaitMarker(t, lab.tapFd, marker, deliveryWait, readTap) {
+		t.Fatal("host, marked, allow IPv4: frame was not delivered")
+	}
+	if n := lab.tpHits(t, lab.tapIfindex); n != 1 {
+		t.Errorf("hits after the allowed host frame = %d, want 1: tp_deliver must decide a host frame whatever its mark", n)
+	}
+
+	lab.tpPublish(t, lab.tapIfindex, denyIPv4)
+	marker = lab.sendHostMarked(t, "host, marked, deny IPv4")
+	if awaitMarker(t, lab.tapFd, marker, quietWait, readTap) {
+		t.Error("host, marked, deny IPv4: frame was delivered, want it denied")
+	}
+	if n := lab.tpHits(t, lab.tapIfindex); n != 2 {
+		t.Errorf("hits after the denied host frame = %d, want 2", n)
+	}
+
+	lab.tpPublish(t, lab.tapIfindex, allowIPv4)
+	lab.assertTapDelivers(t, "decided, allow IPv4")
+	if n := lab.tpHits(t, lab.tapIfindex); n != 3 {
+		t.Errorf("hits after the decided frame = %d, want 3: tp_deliver must skip a packet usid_ingress decided", n)
+	}
+}
+
+// sendHostMarked transmits an IPv4 frame for the tap's guest from the lab
+// namespace through a packet socket carrying tpTestMark, the way a local
+// sender with CAP_NET_ADMIN sets the decided mark, and returns its marker.
+func (lab *redirectLab) sendHostMarked(t *testing.T, label string) []byte {
+	t.Helper()
+	marker := fmt.Appendf(nil, "galactic-host-marked:%s:%d", label, time.Now().UnixNano())
+	payload := make([]byte, max(64, len(marker)))
+	copy(payload, marker)
+
+	totLen := uint16(20 + len(payload))
+	frame := make([]byte, 0, ethHeaderLen+int(totLen))
+	frame = append(frame, tapGuestMAC...)
+	frame = append(frame, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00)
+	frame = append(frame, 0x45, 0x00, byte(totLen>>8), byte(totLen), 0x00, 0x00, 0x40, 0x00)
+	frame = append(frame, 64, 253, 0x00, 0x00)
+	frame = append(frame, 192, 0, 2, 2)
+	frame = append(frame, tapInnerDst...)
+	frame = append(frame, payload...)
+
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open packet socket: %v", err)
+	}
+	defer unix.Close(fd) //nolint:errcheck // a send-only socket
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, tpTestMark); err != nil {
+		t.Fatalf("set SO_MARK: %v", err)
+	}
+	to := &unix.SockaddrLinklayer{Protocol: bswap16(unix.ETH_P_IP), Ifindex: int(lab.tapIfindex)}
+	// A frame tc egress drops fails the send with ENOBUFS.
+	if err := unix.Sendto(fd, frame, 0, to); err != nil && !errors.Is(err, unix.ENOBUFS) {
+		t.Fatalf("send marked host frame: %v", err)
+	}
+	return marker
 }
 
 // TestUsidIngress_TrafficPolicyClassifiesNATReturns checks the outer source

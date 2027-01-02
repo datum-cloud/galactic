@@ -9,13 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -139,10 +142,28 @@ type EgressShardReconciler struct {
 	// will not translate it.
 	Disabled bool
 
+	// DrainHold is how long this shard holds a draining shard's dedicated-egress
+	// workloads preferred, which it publishes as status.drainHold. Zero
+	// publishes none.
+	DrainHold time.Duration
+
 	// CoverageEvents, when non-nil, delivers an event whenever the datapath's
 	// uplink coverage changes, so Ready follows it without waiting for an
 	// unrelated EgressShard or BGPRouter event.
 	CoverageEvents <-chan event.GenericEvent
+
+	// Now returns the current time. Nil means time.Now; tests set it.
+	Now func() time.Time
+
+	// startedAt is when this process started cold, published as
+	// status.activeSince so a rebooted shard is held. It stays zero when the
+	// process adopted a datapath its predecessor programmed, which kept serving
+	// through the restart, so a rollout moves no workload.
+	startedAt time.Time
+
+	// published holds the shards this process has written a status for.
+	// Guarded by syncMu.
+	published map[types.NamespacedName]bool
 
 	// syncMu serializes syncNode between the controller's reconciles and the
 	// startup sync SetupWithManager registers, which run concurrently.
@@ -173,6 +194,14 @@ func (r *EgressShardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			logger.Error(err, "withdraw BGPAdvertisement for deleted EgressShard", "egressShard", req.NamespacedName)
 			return ctrl.Result{}, err
 		}
+		// The exit prefixes the shard advertised are owned by it, so the garbage
+		// collector removes them too; deleting them here, by label, is what
+		// withdraws them at once, and without relying on it.
+		if err := withdrawExitAdvertisements(ctx, r.Client, req.Namespace, req.Name); err != nil {
+			logger.Error(err, "withdraw exit BGPAdvertisements for deleted EgressShard",
+				"egressShard", req.NamespacedName)
+			return ctrl.Result{}, err
+		}
 	case err != nil:
 		return ctrl.Result{}, fmt.Errorf("get EgressShard %s: %w", req.NamespacedName, err)
 	case !shard.DeletionTimestamp.IsZero() && shard.Spec.TargetRef.Name == r.NodeName:
@@ -181,6 +210,11 @@ func (r *EgressShardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// case that changes.
 		if err := withdrawShardAdvertisement(ctx, r.Client, shard.Namespace, shard.Name); err != nil {
 			logger.Error(err, "withdraw BGPAdvertisement for terminating EgressShard", "egressShard", req.NamespacedName)
+			return ctrl.Result{}, err
+		}
+		if err := withdrawExitAdvertisements(ctx, r.Client, shard.Namespace, shard.Name); err != nil {
+			logger.Error(err, "withdraw exit BGPAdvertisements for terminating EgressShard",
+				"egressShard", req.NamespacedName)
 			return ctrl.Result{}, err
 		}
 	}
@@ -429,16 +463,81 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 			}
 		}
 	}
+	// The start of a drain is published so every reader measures the drain
+	// limit from one instant: kept while the drain continues, cleared when it
+	// ends.
+	switch {
+	case !shard.Spec.Drain:
+		shardCopy.Status.DrainStartTime = nil
+	case shard.Status.DrainStartTime == nil:
+		now := metav1.Now()
+		shardCopy.Status.DrainStartTime = &now
+	}
+	// The drain hold the shard is configured with is published beside it, so a
+	// compute node and the advertisement of exit prefixes hold a draining shard
+	// for the same time from the one value, not from two settings that must
+	// match. Unset publishes nothing, and readers use their own default.
+	shardCopy.Status.DrainHold = nil
+	if r.DrainHold > 0 {
+		shardCopy.Status.DrainHold = &metav1.Duration{Duration: r.DrainHold}
+	}
+	// ActiveSince follows the process, not the datapath: it is this process's
+	// cold start. A restart that keeps the datapath changes no condition and
+	// publishes nothing, and a reboot changes none either, which is why the
+	// conditions alone cannot tell readers.
+	key := client.ObjectKeyFromObject(shard)
+	r.setActiveSince(shardCopy, !r.published[key])
 	setEgressShardCondition(shardCopy, r.readyCondition())
 	setEgressShardCondition(shardCopy, programmed)
 
 	if err := r.Status().Update(ctx, shardCopy); err != nil {
 		return fmt.Errorf("update EgressShard %s/%s status: %w", shard.Namespace, shard.Name, err)
 	}
+	if r.published == nil {
+		r.published = map[types.NamespacedName]bool{}
+	}
+	r.published[key] = true
 	if err := r.applyShardAdvertisement(ctx, shardCopy); err != nil {
 		return fmt.Errorf("apply BGPAdvertisement for EgressShard %s/%s: %w", shard.Namespace, shard.Name, err)
 	}
 	return nil
+}
+
+// markColdStart records the process start as the time to publish, unless the
+// datapath already holds an identity its predecessor programmed. Its maps are
+// pinned, so that datapath kept translating through the restart and nothing
+// moved off the shard: a rollout is not a recovery. A reboot clears the pins,
+// so the shard comes up with nothing adopted and is held.
+func (r *EgressShardReconciler) markColdStart() {
+	if !r.startedAt.IsZero() {
+		return
+	}
+	if r.Datapath != nil {
+		if _, adopted := r.Datapath.Programmed(); adopted {
+			return
+		}
+	}
+	now := time.Now
+	if r.Now != nil {
+		now = r.Now
+	}
+	r.startedAt = now()
+}
+
+// setActiveSince sets status.activeSince on shard to this process's cold start
+// when this process has not published the shard yet (first) or the published
+// value is older. The first publish replaces a later value too, so a host that
+// rebooted with its clock behind is held. Later writes in the same process
+// keep the value. A process that adopted its datapath has no cold start and
+// leaves the field alone.
+func (r *EgressShardReconciler) setActiveSince(shard *bgpv1alpha1.EgressShard, first bool) {
+	if r.startedAt.IsZero() {
+		return
+	}
+	if first || shard.Status.ActiveSince == nil || shard.Status.ActiveSince.Time.Before(r.startedAt) {
+		t := metav1.NewTime(r.startedAt)
+		shard.Status.ActiveSince = &t
+	}
 }
 
 // addrString is addr's string form, or empty for the zero Addr rather than
@@ -547,35 +646,53 @@ func (r *EgressShardReconciler) applyShardAdvertisement(ctx context.Context, sha
 
 	name := shardAdvertisementName(shard.Name)
 	key := types.NamespacedName{Namespace: shard.Namespace, Name: name}
+	want := bgpv1alpha1.BGPAdvertisementSpec{
+		RouterRef:     bgpv1alpha1.RouterRef{Name: routerName},
+		AddressFamily: bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN},
+		Prefixes:      prefixes,
+	}
 
-	adv := &bgpv1alpha1.BGPAdvertisement{}
-	err = r.Get(ctx, key, adv)
-	switch {
-	case apierrors.IsNotFound(err):
-		adv = &bgpv1alpha1.BGPAdvertisement{
-			ObjectMeta: metav1.ObjectMeta{Namespace: shard.Namespace, Name: name},
-			Spec: bgpv1alpha1.BGPAdvertisementSpec{
-				RouterRef:     bgpv1alpha1.RouterRef{Name: routerName},
-				AddressFamily: bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN},
-				Prefixes:      prefixes,
-			},
+	// galactic-router writes this object's status, so a read can be stale by
+	// the time it is updated. Retry a conflict against the latest object, and
+	// skip the write when the spec already matches.
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		adv := &bgpv1alpha1.BGPAdvertisement{}
+		err := r.Get(ctx, key, adv)
+		switch {
+		case apierrors.IsNotFound(err):
+			adv = &bgpv1alpha1.BGPAdvertisement{
+				ObjectMeta: metav1.ObjectMeta{Namespace: shard.Namespace, Name: name},
+				Spec:       want,
+			}
+			if err := r.Create(ctx, adv); err != nil {
+				return fmt.Errorf("create BGPAdvertisement %s: %w", name, err)
+			}
+			return nil
+		case err != nil:
+			return fmt.Errorf("get BGPAdvertisement %s: %w", name, err)
 		}
-		if err := r.Create(ctx, adv); err != nil {
-			return fmt.Errorf("create BGPAdvertisement %s: %w", name, err)
+
+		if shardAdvertisementSpecMatches(adv.Spec, want) {
+			return nil
+		}
+		advCopy := adv.DeepCopy()
+		advCopy.Spec.RouterRef = want.RouterRef
+		advCopy.Spec.AddressFamily = want.AddressFamily
+		advCopy.Spec.Prefixes = want.Prefixes
+		if err := r.Update(ctx, advCopy); err != nil {
+			return fmt.Errorf("update BGPAdvertisement %s: %w", name, err)
 		}
 		return nil
-	case err != nil:
-		return fmt.Errorf("get BGPAdvertisement %s: %w", name, err)
-	}
+	})
+}
 
-	advCopy := adv.DeepCopy()
-	advCopy.Spec.RouterRef = bgpv1alpha1.RouterRef{Name: routerName}
-	advCopy.Spec.AddressFamily = bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN}
-	advCopy.Spec.Prefixes = prefixes
-	if err := r.Update(ctx, advCopy); err != nil {
-		return fmt.Errorf("update BGPAdvertisement %s: %w", name, err)
-	}
-	return nil
+// shardAdvertisementSpecMatches reports whether got already carries the router
+// reference, address family and prefixes applyShardAdvertisement sets. Other
+// spec fields are not applyShardAdvertisement's to manage and are ignored.
+func shardAdvertisementSpecMatches(got, want bgpv1alpha1.BGPAdvertisementSpec) bool {
+	return got.RouterRef == want.RouterRef &&
+		got.AddressFamily == want.AddressFamily &&
+		slices.Equal(got.Prefixes, want.Prefixes)
 }
 
 // withdrawShardAdvertisement deletes the BGPAdvertisement
@@ -644,6 +761,7 @@ func (r *EgressShardReconciler) readyCondition() metav1.Condition {
 // EgressShard exists, no event ever arrives to clear it, and the node would go
 // on translating for a shard that no longer exists.
 func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.markColdStart()
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		if !mgr.GetCache().WaitForCacheSync(ctx) {
 			return nil

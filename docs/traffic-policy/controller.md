@@ -55,7 +55,10 @@ Apply, in order:
    ValidatingWebhookConfiguration and pod MutatingWebhookConfiguration.
 
 The webhook fails closed, so install it only with the Deployment it points
-at. With no replica serving, every TrafficPolicy write is refused; the
-Deployment runs two replicas with a PodDisruptionBudget for that reason.
+at. With no replica serving, every TrafficPolicy write is refused. The
+Deployment runs one replica, so a restart or reschedule of its pod blocks
+`TrafficPolicy` writes, and creation of pods that need a VPC interface, until
+the pod is ready again. Patch `replicas` and add a PodDisruptionBudget if a
+cell needs the webhook to survive a pod restart.
 Nothing here is in the root `config/kustomization.yaml`, and installing it
 changes no packet until the datapath enforces policy.

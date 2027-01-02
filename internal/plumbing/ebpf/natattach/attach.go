@@ -111,6 +111,9 @@ func PopulateProgArray(objs *natprog.NatObjects) error {
 		natprog.ProgNAT64ICMPForward: objs.Nat64IcmpForward,
 		natprog.ProgNAT64ICMPReturn:  objs.Nat64IcmpReturn,
 		natprog.ProgNAT64ICMPError:   objs.Nat64IcmpError,
+
+		natprog.ProgNAT66TenantICMPError: objs.Nat66TenantIcmpError,
+		natprog.ProgNAT64TenantICMPError: objs.Nat64TenantIcmpError,
 	}
 	for slot, prog := range slots {
 		if prog == nil {

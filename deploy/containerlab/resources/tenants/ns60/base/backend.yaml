@@ -68,17 +68,26 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
           # socat sets SOCAT_PEERADDR to the client's address for each
-          # connection or datagram. On TCP, nofork makes the connection the
-          # reply command's stdout. Without it socat relays the command's
-          # output through a pipe, and can close the connection unanswered
-          # when the command exits before socat drains the pipe (#1753).
+          # connection or datagram.
+          #
+          # On TCP, nofork makes the connection the reply command's stdout.
+          # Without it socat relays the command's output through a pipe, and can
+          # close the connection unanswered when the command exits before socat
+          # drains the pipe (#1753).
+          #
+          # On UDP, SYSTEM:...!!/dev/null sends the reply command's output to the
+          # client and the client's bytes to /dev/null. With a plain SYSTEM
+          # address socat writes the client's request to the command, which has
+          # usually exited by then without reading it. That write fails with
+          # EPIPE, and when it comes first socat exits and closes the flow
+          # without sending the reply.
           command:
             - sh
             - -c
             - |
               reply='echo "$POD_NAME $SOCAT_PEERADDR"'
               socat TCP6-LISTEN:80,reuseaddr,fork SYSTEM:"$reply",nofork &
-              exec socat UDP6-RECVFROM:80,reuseaddr,fork SYSTEM:"$reply"
+              exec socat UDP6-RECVFROM:80,reuseaddr,fork SYSTEM:"$reply"'!!'/dev/null
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -124,14 +133,23 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
           # socat sets SOCAT_PEERADDR to the client's address for each
-          # connection or datagram. On TCP, nofork makes the connection the
-          # reply command's stdout. Without it socat relays the command's
-          # output through a pipe, and can close the connection unanswered
-          # when the command exits before socat drains the pipe (#1753).
+          # connection or datagram.
+          #
+          # On TCP, nofork makes the connection the reply command's stdout.
+          # Without it socat relays the command's output through a pipe, and can
+          # close the connection unanswered when the command exits before socat
+          # drains the pipe (#1753).
+          #
+          # On UDP, SYSTEM:...!!/dev/null sends the reply command's output to the
+          # client and the client's bytes to /dev/null. With a plain SYSTEM
+          # address socat writes the client's request to the command, which has
+          # usually exited by then without reading it. That write fails with
+          # EPIPE, and when it comes first socat exits and closes the flow
+          # without sending the reply.
           command:
             - sh
             - -c
             - |
               reply='echo "$POD_NAME $SOCAT_PEERADDR"'
               socat TCP6-LISTEN:80,reuseaddr,fork SYSTEM:"$reply",nofork &
-              exec socat UDP6-RECVFROM:80,reuseaddr,fork SYSTEM:"$reply"
+              exec socat UDP6-RECVFROM:80,reuseaddr,fork SYSTEM:"$reply"'!!'/dev/null

@@ -23,7 +23,7 @@ import (
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/diag"
-	"go.datum.net/galactic/internal/edge/ownership"
+	"go.datum.net/galactic/internal/ownership"
 	"go.datum.net/galactic/internal/plumbing/ebpf/forwardgatemap"
 )
 
@@ -797,6 +797,167 @@ func TestScopeOwnership(t *testing.T) {
 	}
 	if rec, _ := auth.Read(ownership.VPCScope(vpcB)); rec.Owner != "galactic-cni/test" || rec.Transitioning {
 		t.Fatalf("another writer's scope was taken: %+v", rec)
+	}
+}
+
+// workerOwnScope gives vpc's scope to a galactic-worker incarnation, as
+// Worker's adoption of a node's VPC scope does.
+func (f *fixture) workerOwnScope(vpc string) {
+	f.t.Helper()
+	auth, err := ownership.New(f.stateDir)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := auth.Relinquish(ownership.VPCScope(vpc), func(ownership.Record) bool { return true },
+		ownership.WorkerOwnerPrefix+"test"); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// TestWorkerOwnedScopeReleases releases a deleted attachment's link, device
+// and gate rows from a process without --worker-socket when Galactic Worker
+// owns the VPC's scope, reports Released, and fails the process's health
+// with a message that names the flag until the scope stops being Worker's.
+func TestWorkerOwnedScopeReleases(t *testing.T) {
+	f := newFixture(t)
+	a := f.agent()
+	f.pod(pod1UID)
+	f.attach("a", attA, pod1UID, vpcA, addr, true)
+	f.attach("b", attB, pod1UID, vpcA, "fd00:aa::2", false)
+	f.reconcile(a)
+	f.programmed("a")
+	f.programmed("b")
+	index := f.hostLink("a").Attrs().Index
+	bIndex := f.hostLink("b").Attrs().Index
+	if a.Healthy(nil) != nil {
+		t.Fatal("a process that owns its scopes is unhealthy")
+	}
+
+	f.workerOwnScope(vpcA)
+	if err := f.client.Delete(context.Background(), f.get("a")); err != nil {
+		t.Fatal(err)
+	}
+	err := a.Reconcile(context.Background())
+	if !errors.Is(err, ownership.ErrNotOwner) || !strings.Contains(err.Error(), "--worker-socket") {
+		t.Fatalf("pass over a Worker-owned scope = %v, want ErrNotOwner naming --worker-socket", err)
+	}
+	if c := f.condition("a", galacticv1alpha1.EdgeAttachmentReleased); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("deleted attachment in a Worker-owned scope not released: %+v", c)
+	}
+	if _, ok := f.dp.table(index); ok {
+		t.Fatal("release left the link's datapath rows")
+	}
+	if len(f.links()) != 1 || f.hostLink("b").Attrs().Index != bIndex {
+		t.Fatal("release touched the live attachment's link")
+	}
+	if _, ok := f.dp.table(bIndex); !ok {
+		t.Fatal("release removed the live attachment's datapath rows")
+	}
+	if c := f.condition("b", galacticv1alpha1.EdgeAttachmentProgrammed); c == nil ||
+		c.Reason != ReasonOwnershipUnavailable || !strings.Contains(c.Message, "--worker-socket") {
+		t.Fatalf("live attachment in a Worker-owned scope reported %+v", c)
+	}
+	herr := a.Ready(nil)
+	if herr == nil || !strings.Contains(herr.Error(), "--worker-socket") {
+		t.Fatalf("readiness with a Worker-owned scope = %v, want an error naming --worker-socket", herr)
+	}
+	if err := a.Healthy(nil); err != nil {
+		t.Fatalf("liveness with a Worker-owned scope = %v, want healthy so the agent is not restarted", err)
+	}
+}
+
+// TestWorkerOwnedReleaseRemovesRoutedAddress removes a deleted attachment's
+// routed address from its VRF table before the attachment reports Released,
+// while the scope stays Worker's and its live attachment keeps its address.
+func TestWorkerOwnedReleaseRemovesRoutedAddress(t *testing.T) {
+	f := newFixture(t)
+	a := f.agent()
+	f.pod(pod1UID)
+	f.attach("a", attA, pod1UID, vpcA, addr, true)
+	f.attach("b", attB, pod1UID, vpcA, "fd00:aa::2", false)
+	f.reconcile(a)
+	f.programmed("a")
+	f.programmed("b")
+	f.expectLocal(vpcA, addr+"/128", "fd00:aa::2/128")
+
+	f.workerOwnScope(vpcA)
+	if err := f.client.Delete(context.Background(), f.get("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reconcile(context.Background()); !errors.Is(err, ownership.ErrNotOwner) {
+		t.Fatalf("pass over a Worker-owned scope = %v, want ErrNotOwner", err)
+	}
+	if c := f.condition("a", galacticv1alpha1.EdgeAttachmentReleased); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("deleted attachment not released: %+v", c)
+	}
+	f.expectLocal(vpcA, "fd00:aa::2/128")
+}
+
+// TestWorkerOwnedFailedReleaseRetriesOnce retries a failed release once per
+// pass with its attachment, and does not release the same link again as an
+// orphan without the attachment and pod.
+func TestWorkerOwnedFailedReleaseRetriesOnce(t *testing.T) {
+	f := newFixture(t)
+	a := f.agent()
+	f.pod(pod1UID)
+	f.attach("a", attA, pod1UID, vpcA, addr, true)
+	f.attach("b", attB, pod1UID, vpcA, "fd00:aa::2", false)
+	f.reconcile(a)
+	f.programmed("a")
+	f.programmed("b")
+	index := f.hostLink("a").Attrs().Index
+
+	f.workerOwnScope(vpcA)
+	if err := f.client.Delete(context.Background(), f.get("a")); err != nil {
+		t.Fatal(err)
+	}
+	f.dp.failUnregister = 2
+	if err := a.Reconcile(context.Background()); !errors.Is(err, ownership.ErrNotOwner) {
+		t.Fatalf("pass over a Worker-owned scope = %v, want ErrNotOwner", err)
+	}
+	if got := f.dp.failUnregister; got != 1 {
+		t.Fatalf("failed release attempted Unregister %d times in one pass, want 1", 2-got)
+	}
+	if c := f.condition("a", galacticv1alpha1.EdgeAttachmentReleased); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("attachment whose release failed reported Released: %+v", c)
+	}
+	if len(f.links()) != 2 {
+		t.Fatal("failed release removed the link")
+	}
+	f.dp.failUnregister = 0
+	_ = a.Reconcile(context.Background())
+	if c := f.condition("a", galacticv1alpha1.EdgeAttachmentReleased); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("retried release not reported: %+v", c)
+	}
+	if _, ok := f.dp.table(index); ok {
+		t.Fatal("retried release left the link's datapath rows")
+	}
+}
+
+// TestWorkerOwnedReadinessClears clears a Worker-owned scope from the process's
+// readiness once the scope stops being Worker's, or has no attachment left.
+func TestWorkerOwnedReadinessClears(t *testing.T) {
+	a := &Agent{}
+	a.setWorkerOwned(ownership.VPCScope(vpcA), true)
+	if err := a.Ready(nil); err == nil || !strings.Contains(err.Error(), "--worker-socket") {
+		t.Fatalf("readiness with a Worker-owned scope = %v, want an error naming --worker-socket", err)
+	}
+	a.setWorkerOwned(ownership.VPCScope(vpcA), false)
+	if err := a.Ready(nil); err != nil {
+		t.Fatalf("readiness after the scope stopped being Worker's = %v", err)
+	}
+	a.setWorkerOwned(ownership.VPCScope(vpcA), true)
+	a.keepWorkerScopes(map[string]bool{vpcB: true})
+	if err := a.Ready(nil); err != nil {
+		t.Fatalf("readiness after the scope's last attachment went = %v", err)
+	}
+	a.setWorkerOwned(ownership.VPCScope(vpcA), true)
+	if err := a.Healthy(nil); err != nil {
+		t.Fatalf("liveness with a Worker-owned scope = %v, want healthy", err)
+	}
+	a.keepWorkerScopes(map[string]bool{vpcA: true})
+	if a.Ready(nil) == nil {
+		t.Fatal("readiness cleared while the Worker-owned scope still has an attachment")
 	}
 }
 

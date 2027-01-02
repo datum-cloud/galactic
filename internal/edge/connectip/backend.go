@@ -10,6 +10,20 @@ import (
 	"net/netip"
 )
 
+// The lengths a session's prefix may have: an authorized connector holds a
+// /96, and a workload admitted by its own identity a /112.
+const (
+	connectorPrefixBits = 96
+	workloadPrefixBits  = 112
+)
+
+// ValidPrefix reports whether a session may hold p: a masked IPv6 /96 or
+// /112.
+func ValidPrefix(p netip.Prefix) bool {
+	return p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6() && p == p.Masked() &&
+		(p.Bits() == connectorPrefixBits || p.Bits() == workloadPrefixBits)
+}
+
 // SessionInfo identifies one admitted CONNECT-IP request.
 type SessionInfo struct {
 	// ID identifies this request within the admission authority.
@@ -18,7 +32,7 @@ type SessionInfo struct {
 	Principal string
 	// VPC is the VPC the request was admitted to.
 	VPC string
-	// Prefix is the connector's authorized, masked IPv6 /96.
+	// Prefix is the session's authorized prefix (ValidPrefix).
 	Prefix netip.Prefix
 	// Connector, Attachment and Claim are immutable authority identities.
 	Connector  string
@@ -69,7 +83,7 @@ var ErrForbidden = errors.New("forbidden")
 
 // Admission is the trusted control-plane adapter for a CONNECT-IP request.
 // It authenticates the credential, checks gVPC access and acquires the connector's
-// exclusive /96 claim on a programmed attachment. A failed call releases any
+// exclusive prefix claim on a programmed attachment. A failed call releases any
 // partial resources. It must honor ctx and never log or retain raw credentials.
 // Allocation, connector identity and reconnect policy belong to this authority.
 type Admission interface {

@@ -44,7 +44,7 @@ func main() {
 // means the informer cache never syncs and the reconciler is silently blocked,
 // so this logs a clear, actionable message at startup instead.
 func checkWatchPermissions(mgr ctrl.Manager) {
-	c, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
+	c, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()})
 	if err != nil {
 		ctrl.Log.Error(err, "RBAC pre-flight: cannot create client, skipping check")
 		return

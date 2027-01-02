@@ -14,13 +14,3 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/imagePullPolicy
         value: Never
-  - target:
-      kind: CronJob
-      name: fabric-api-janitor
-    patch: |-
-      - op: replace
-        path: /spec/jobTemplate/spec/template/spec/containers/0/image
-        value: fabric-api:latest
-      - op: add
-        path: /spec/jobTemplate/spec/template/spec/containers/0/imagePullPolicy
-        value: Never

@@ -35,9 +35,9 @@ import (
 const SidecarTableIDBase = uint32(0x10000)
 
 // HostTableIDMin and HostTableIDMax bound the routing table IDs Add allocates.
-// HostTableIDMax stops short of SidecarTableIDBase: the host's installer keeps
-// its sidecar return-path tables in the host namespace in the IDs between the
-// two (internal/installer/sidecarreturn.go).
+// HostTableIDMax stops short of SidecarTableIDBase. The IDs between the two
+// are reserved for host-side ingress return tables from older installers.
+// The installer cleans them up as legacy sidecars stop using them.
 const (
 	HostTableIDMin = uint32(1)
 	HostTableIDMax = uint32(0xEFFF)

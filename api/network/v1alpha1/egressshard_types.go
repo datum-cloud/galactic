@@ -103,6 +103,73 @@ const (
 // mis-sources every flow while reporting Ready.
 const ConditionTypeProgrammed string = "Programmed"
 
+// ConditionTypeRulesSynced indicates whether this shard has applied every
+// EgressExitRule that selects it, at least once since it started. It is False
+// before the first full pass and while a pass cannot read the rules or the
+// tables. A rule whose write failed shows that on the rule's own status. It
+// never affects Ready: a shard still syncing rules keeps serving shared egress.
+const ConditionTypeRulesSynced string = "RulesSynced"
+
+// Reasons for the RulesSynced condition.
+const (
+	// RulesSyncedReasonSynced means every rule selecting the shard has been
+	// processed; a rule that could not be applied says why in its own status.
+	RulesSyncedReasonSynced string = "Synced"
+
+	// RulesSyncedReasonSyncing means the shard has not finished its first pass.
+	RulesSyncedReasonSyncing string = "Syncing"
+
+	// RulesSyncedReasonSyncFailed means a pass could not read the rules or
+	// the entries the tables already hold, and is being retried. A failed
+	// write of one rule shows on that rule's status.
+	RulesSyncedReasonSyncFailed string = "SyncFailed"
+)
+
+// ConditionTypeDedicatedEgress reports whether the shard serves dedicated
+// egress addresses. It is True while Spec.DisableDedicatedEgress is false, and
+// False with reason DedicatedEgressReasonDisabledByGate once the gate is off.
+// It never affects Ready: a shard with the gate off keeps serving shared
+// egress.
+const ConditionTypeDedicatedEgress string = "DedicatedEgress"
+
+// Reasons for the DedicatedEgress condition.
+const (
+	// DedicatedEgressReasonEnabled means the shard serves the dedicated egress
+	// rules that select it.
+	DedicatedEgressReasonEnabled string = "Enabled"
+
+	// DedicatedEgressReasonDisabledByGate means Spec.DisableDedicatedEgress is
+	// set: the shard holds no dedicated entry, advertises no exit prefix and is
+	// no candidate for a ruled workload.
+	DedicatedEgressReasonDisabledByGate string = "DisabledByGate"
+)
+
+// ConditionTypeNodeClassesServed reports whether the shard translates every
+// class its node routes: NAT66, and one NAT64 class per prefix in the node's
+// NAT64 prefix list. The node's CNI writes it. It is False with reason
+// NodeClassesServedReasonClassNotServed when the node routes a class the shard
+// does not translate, so a dedicated-egress placement on the node cannot use
+// the shard and its workloads fall back to ordinary placement. It never
+// affects Ready.
+const ConditionTypeNodeClassesServed string = "NodeClassesServed"
+
+// Reasons for the NodeClassesServed condition.
+const (
+	// NodeClassesServedReasonServed means the shard translates every class
+	// its node routes.
+	NodeClassesServedReasonServed string = "Served"
+
+	// NodeClassesServedReasonClassNotServed means the node routes a class the
+	// shard does not translate; the condition's message names it.
+	NodeClassesServedReasonClassNotServed string = "ClassNotServed"
+
+	// NodeClassesServedReasonNotApplicable means dedicated egress placement
+	// no longer applies on the node, for example because it runs hashed
+	// egress mode, so an earlier ClassNotServed no longer describes a
+	// placement. The condition is Unknown.
+	NodeClassesServedReasonNotApplicable string = "NotApplicable"
+)
+
 // Programmed sub-reasons — used as Programmed.Reason.
 const (
 	// ProgrammedReasonAddressesProgrammed indicates the datapath is
@@ -332,6 +399,24 @@ type EgressShardSpec struct {
 	// +optional
 	Drain bool `json:"drain,omitempty"`
 
+	// DisableDedicatedEgress turns dedicated egress addresses off on this shard
+	// without a restart, and is the rollback path for the feature. While it is
+	// set the shard clears every dedicated entry it holds, withdraws the exit
+	// prefixes it advertises, and stops being a candidate for a workload that
+	// has an EgressExitRule: the node releases its placement to it and sends
+	// the workload from the shared address. The shard keeps serving shared
+	// egress.
+	//
+	// Open dedicated sessions are cut, not drained: the workload's flows change
+	// source address at once, so a peer resets them. Drain does not move a
+	// ruled workload. Clearing the field writes the entries and advertisements
+	// again.
+	//
+	// Reported by the DedicatedEgress condition and the
+	// galactic_nat_dedicated_egress_enabled metric.
+	// +optional
+	DisableDedicatedEgress bool `json:"disableDedicatedEgress,omitempty"`
+
 	// NAT64Standby marks a shard whose ShardAddressIPv4 is attracted to a
 	// sibling shard's node while that sibling is up, as when every edge in a
 	// site announces one shared IPv4 prefix and the standby prepends its
@@ -398,6 +483,34 @@ type EgressShardStatus struct {
 	// Spec.TranslateWellKnownPrefix. False whenever ShardAddressIPv4 is empty.
 	// +optional
 	TranslatesWellKnownPrefix bool `json:"translatesWellKnownPrefix,omitempty"`
+
+	// ActiveSince is when the shard last came up with nothing adopted from a
+	// previous process, as after a host reboot. A restart that keeps the datapath
+	// leaves it alone, since nothing moved off the shard. A host that reboots is
+	// held before workloads return to it, even though its Ready and Programmed
+	// conditions never changed. Readers take the later of this and those
+	// condition times. Absent on a shard that has not published it, which
+	// readers treat as no reboot. An older CRD prunes it, and the hold then
+	// does not apply.
+	// +optional
+	ActiveSince *metav1.Time `json:"activeSince,omitempty"`
+
+	// DrainStartTime is when the shard's node first saw Spec.Drain set. It is
+	// set while Spec.Drain is true and cleared when it is not, so everything
+	// that reads the status measures the drain limit from the same instant,
+	// whenever it started watching. Readers compare it with their own clock,
+	// so it is accurate to the skew between the two clocks, seconds in
+	// practice.
+	// +optional
+	DrainStartTime *metav1.Time `json:"drainStartTime,omitempty"`
+
+	// DrainHold is how long this shard's configuration holds a draining
+	// shard's prefixes after DrainStartTime. Dedicated egress no longer reads
+	// it: a draining shard keeps its rules and their advertisement. A reader
+	// treats an absent or out of range value (outside one second to one hour)
+	// as unset.
+	// +optional
+	DrainHold *metav1.Duration `json:"drainHold,omitempty"`
 
 	// Conditions contains the standard conditions for this resource,
 	// including Programmed (see ConditionTypeProgrammed).

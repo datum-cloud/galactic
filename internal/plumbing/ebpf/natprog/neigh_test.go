@@ -238,7 +238,7 @@ func TestReturn_KernelResolvesUnresolvedNextHop(t *testing.T) {
 			t.Fatalf("enable forwarding via %s: %v", path, err)
 		}
 	}
-	uplinkFd, uplink := openTap(t, "up0")
+	uplinkFd, uplink := openTap(t, parentUplink)
 
 	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "nh0"}, PeerName: "nh1"}); err != nil {
 		t.Fatalf("add veth pair: %v", err)

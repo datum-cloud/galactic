@@ -111,8 +111,22 @@ func (lab *redirectLab) sendServiceDatagram(
 	srcPort, destPort uint16,
 ) []byte {
 	t.Helper()
+	return lab.sendSizedServiceDatagram(t, label, direction, src, dest, srcPort, destPort, 64)
+}
+
+// sendSizedServiceDatagram is sendServiceDatagram with a UDP payload of size
+// bytes.
+func (lab *redirectLab) sendSizedServiceDatagram(
+	t *testing.T,
+	label string,
+	direction byte,
+	src, dest netip.Addr,
+	srcPort, destPort uint16,
+	size int,
+) []byte {
+	t.Helper()
 	marker := fmt.Appendf(nil, "galactic-remote-service:%s:%d", label, time.Now().UnixNano())
-	payload := make([]byte, 64)
+	payload := make([]byte, size)
 	copy(payload, marker)
 
 	udp := make([]byte, 8, 8+len(payload))

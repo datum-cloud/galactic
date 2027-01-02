@@ -17,6 +17,16 @@ import (
 // can succeed once the release completes.
 var ErrReleasePending = errors.New("previous admission still being released")
 
+// ErrLimited indicates that Admission has no place for the request now,
+// because a session limit is reached. It is not an authority failure, and the
+// request can succeed once another session ends.
+var ErrLimited = errors.New("session limit reached")
+
+// ErrTokenInUse indicates that a live session holds the request's token, which
+// admits one session at a time. It is routine when a client returns before its
+// earlier session has ended, not an authority failure.
+var ErrTokenInUse = errors.New("token already in use")
+
 // RetryAfterError is an Admit error that says how long the client should
 // wait before it tries again. The server answers it with a Retry-After
 // header.

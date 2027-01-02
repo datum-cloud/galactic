@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 
@@ -28,19 +29,47 @@ import (
 // role, and reads coverage back from the pinned state. The datapath fills its
 // slot and renews the slot's lease itself.
 //
-// Unlike Set, nothing here is all-or-nothing and nothing is ever detached: an
+// Unlike Set, nothing here is all-or-nothing, and Reconcile never detaches: an
 // interface the dispatcher cannot hold yet is reported missing and tried again
 // on the next Reconcile, and an interface that leaves the set keeps the root
-// (another datapath may still use it) and its role (an auto-detected uplink
-// set is often partial while routing converges).
+// and its role until the caller calls Retire. A caller whose selection can
+// shrink only for a moment, such as an auto-detected uplink set while routing
+// converges, retires on startup alone.
+//
+// An attach that bounced the interface and still failed is not tried again on
+// the next Reconcile but after a back-off, so a driver that refuses the attach
+// the same way each time does not take the interface down on every pass.
 type DispatchSet struct {
 	backend dispatchBackend
 	// mode is the dispatcher's attach mode, which decides the pre-attach
 	// support check.
 	mode xdpmode.Mode
+	// now is the clock the attach back-off reads; nil means time.Now.
+	now func() time.Time
 
 	mu      sync.Mutex
 	missing []string
+	// backoff holds, by interface name, the attaches that bounced the
+	// interface and failed.
+	backoff map[string]attachRetry
+}
+
+// The back-off after an attach that bounced its interface and failed starts at
+// attachBackoffMin and doubles with each further failure up to
+// attachBackoffMax, as the dispatcher's own back-off for a failed mode
+// migration does.
+const (
+	attachBackoffMin = 30 * time.Second
+	attachBackoffMax = 10 * time.Minute
+)
+
+// attachRetry is one interface's attach back-off.
+type attachRetry struct {
+	// ifindex is the interface the failure happened on. An interface
+	// recreated under the same name starts without a back-off.
+	ifindex int
+	delay   time.Duration
+	next    time.Time
 }
 
 // dispatchBackend is what DispatchSet needs from the dispatcher, so its tests
@@ -59,6 +88,9 @@ type dispatchBackend interface {
 	coverage(ifindex int) error
 	// prune releases pinned links whose interface is gone.
 	prune(ctx context.Context) error
+	// retire takes the datapath's role off every interface outside keep and
+	// detaches the dispatcher where no role is left (RetireRole).
+	retire(ctx context.Context, keep []string) ([]string, error)
 }
 
 // NewDispatchSet returns a DispatchSet putting program's slot on interfaces
@@ -90,6 +122,14 @@ func NewDispatchSet(d *xdpdispatch.Dispatcher, slot xdpdispatch.Slot,
 // attach, and the wait for a bounced bond member to rejoin its aggregate all
 // run under the dispatch lock, so no other process bounces a second member of
 // the same bond in between.
+//
+// An attach that bounced the interface and failed puts the interface in a
+// back-off. Until it ends, a Reconcile leaves the interface missing without
+// trying to attach again, so the netlink change the bounce caused does not
+// start the next bounce. A caller that reconciles on a timer as well as on
+// netlink changes, as OnNetlinkChange does, retries once the back-off ends.
+// The back-off does not hold back an interface the root is already on, since
+// adding the role there bounces nothing.
 func (s *DispatchSet) Reconcile(ctx context.Context, desired []string) []string {
 	if err := s.backend.prune(ctx); err != nil {
 		slog.Warn("xdpattach: cannot prune dispatcher links of removed interfaces", "err", err)
@@ -116,6 +156,14 @@ func (s *DispatchSet) Reconcile(ctx context.Context, desired []string) []string 
 			missing = append(missing, name)
 			continue
 		}
+		if !linked {
+			if next, ok := s.backingOff(name, ifindex); ok {
+				slog.Debug("xdpattach: XDP dispatcher attach to interface is backing off after a failure",
+					"interface", name, "retryAfter", next)
+				missing = append(missing, name)
+				continue
+			}
+		}
 
 		var bondErr error
 		bounced, err := s.backend.ensure(ctx, ifindex,
@@ -130,11 +178,19 @@ func (s *DispatchSet) Reconcile(ctx context.Context, desired []string) []string 
 			blocked = true
 		}
 		if err != nil {
-			slog.Warn("xdpattach: cannot put the XDP dispatcher on interface yet, will retry",
-				"interface", name, "err", err)
+			if bounced {
+				delay, next := s.recordFailure(name, ifindex)
+				slog.Warn("xdpattach: attaching the XDP dispatcher bounced the interface and failed; "+
+					"backing off before trying it again",
+					"interface", name, "err", err, "backoff", delay, "retryAfter", next)
+			} else {
+				slog.Warn("xdpattach: cannot put the XDP dispatcher on interface yet, will retry",
+					"interface", name, "err", err)
+			}
 			missing = append(missing, name)
 			continue
 		}
+		s.clearBackoff(name)
 		if bounced {
 			slog.Info("xdpattach: attached the XDP dispatcher to interface", "interface", name)
 		}
@@ -162,6 +218,55 @@ func (s *DispatchSet) Reconcile(ctx context.Context, desired []string) []string 
 	return missing
 }
 
+// clock returns the current time from s.now, or time.Now when it is unset.
+func (s *DispatchSet) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// backingOff reports whether an attach to name, now at ifindex, waits out a
+// back-off, and until when. A back-off recorded for another ifindex belonged
+// to an interface since removed, and is dropped.
+func (s *DispatchSet) backingOff(name string, ifindex int) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.backoff[name]
+	if !ok {
+		return time.Time{}, false
+	}
+	if r.ifindex != ifindex {
+		delete(s.backoff, name)
+		return time.Time{}, false
+	}
+	return r.next, s.clock().Before(r.next)
+}
+
+// recordFailure starts or doubles name's back-off after an attach that bounced
+// it and failed, and returns the new delay and when it ends.
+func (s *DispatchSet) recordFailure(name string, ifindex int) (time.Duration, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delay := attachBackoffMin
+	if r, ok := s.backoff[name]; ok && r.ifindex == ifindex {
+		delay = min(2*r.delay, attachBackoffMax)
+	}
+	next := s.clock().Add(delay)
+	if s.backoff == nil {
+		s.backoff = map[string]attachRetry{}
+	}
+	s.backoff[name] = attachRetry{ifindex: ifindex, delay: delay, next: next}
+	return delay, next
+}
+
+// clearBackoff forgets name's back-off after an attach that succeeded.
+func (s *DispatchSet) clearBackoff(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.backoff, name)
+}
+
 // attachable applies the pre-attach guards to name.
 func (s *DispatchSet) attachable(name string) error {
 	if err := checkModeSupport([]string{name}, s.mode); err != nil {
@@ -176,6 +281,26 @@ func (s *DispatchSet) attachable(name string) error {
 			"attaching now would take the bond down", name)
 	}
 	return nil
+}
+
+// Retire takes this datapath's role off every interface outside keep, and
+// detaches the dispatcher from every interface outside keep that no Galactic
+// role uses any more (RetireRole). Reconcile never does either, so a caller
+// retires once the interfaces it now selects are covered, on startup and after
+// each change to its selection. It returns the interfaces still holding the
+// dispatcher that it could not detach yet; none of them carries this
+// datapath's role.
+func (s *DispatchSet) Retire(ctx context.Context, keep []string) []string {
+	pending, err := s.backend.retire(ctx, keep)
+	if err != nil {
+		slog.Warn("xdpattach: cannot retire the datapath from every interface it no longer selects, will retry",
+			"err", err)
+	}
+	if len(pending) > 0 {
+		slog.Warn("xdpattach: the XDP dispatcher is still attached to interfaces no datapath selects",
+			"interfaces", pending)
+	}
+	return pending
 }
 
 // Missing returns what the last Reconcile reported missing.
@@ -235,6 +360,10 @@ func (k *kernelDispatch) ensure(ctx context.Context, ifindex int, guard, afterBo
 }
 
 func (k *kernelDispatch) coverage(ifindex int) error { return k.d.Coverage(ifindex, k.slot, k.program) }
+
+func (k *kernelDispatch) retire(ctx context.Context, keep []string) ([]string, error) {
+	return RetireRole(ctx, k.d, k.role, keep)
+}
 
 func (k *kernelDispatch) prune(ctx context.Context) error {
 	l, err := k.d.Lock(ctx)

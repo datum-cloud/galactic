@@ -13,10 +13,10 @@ import (
 	"time"
 )
 
-// TestAdmissionReleasePending answers an Admission refusing with
-// ErrReleasePending as 503 release_pending with Retry-After, and another
-// refusal as 503 unavailable without it.
-func TestAdmissionReleasePending(t *testing.T) {
+// TestAdmissionRetryLater answers an Admission refusing with
+// ErrReleasePending, ErrLimited or ErrTokenInUse as 503 under an outcome of its
+// own, with Retry-After, and another refusal as 503 unavailable without it.
+func TestAdmissionRetryLater(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		err        error
@@ -25,6 +25,10 @@ func TestAdmissionReleasePending(t *testing.T) {
 	}{
 		{"ReleasePending", &RetryAfterError{Err: fmt.Errorf("authority: %w", ErrReleasePending),
 			After: 2500 * time.Millisecond}, outcomeReleasePending, "3"},
+		{"Limited", &RetryAfterError{Err: fmt.Errorf("authorizer: %w", ErrLimited), After: 30 * time.Second},
+			outcomeLimited, "30"},
+		{"TokenInUse", &RetryAfterError{Err: fmt.Errorf("authorizer: %w", ErrTokenInUse), After: 5 * time.Second},
+			outcomeTokenInUse, "5"},
 		{"Unavailable", errors.New("authority answered 503 Service Unavailable"), outcomeUnavailable, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

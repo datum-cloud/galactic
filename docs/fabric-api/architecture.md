@@ -6,13 +6,12 @@ Use [deployment](deployment.md) to install it, [configuration](configuration.md)
 
 ## Components and ownership
 
-| Component             | Responsibility                                                                          | Location                                   |
-| --------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `fabric-api node`     | Reads FRR, maintains the search index, executes bounded probes                          | Sidecar in each opted-in fabric-router pod |
-| `fabric-api gateway`  | Discovers nodes, schedules requests, writes FabricQuery status, serves operator queries | Leader-elected Deployment per cell         |
-| `fabric-api certsync` | Copies validated credentials from the CSI volume to node-local tmpfs                    | Separate fabric-api-certs DaemonSet        |
-| `fabric-api janitor`  | Deletes expired or retained FabricQuery copies with deletion preconditions              | CronJob per cell                           |
-| `fabric-api query`    | Operator client for node and gateway RPCs                                               | Operator environment                       |
+| Component             | Responsibility                                                                                                  | Location                                   |
+| --------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `fabric-api node`     | Reads FRR, maintains the search index, executes bounded probes                                                  | Sidecar in each opted-in fabric-router pod |
+| `fabric-api gateway`  | Discovers nodes, schedules requests, writes FabricQuery status, serves operator queries, deletes expired copies | Leader-elected Deployment per cell         |
+| `fabric-api certsync` | Copies validated credentials from the CSI volume to node-local tmpfs                                            | Separate fabric-api-certs DaemonSet        |
+| `fabric-api query`    | Operator client for node and gateway RPCs                                                                       | Operator environment                       |
 
 All use one image. The node sidecar shares FRR's pod-scoped `/run/frr` socket directory. The gateway has no FRR dependency. The image contains neither FRR, `vtysh`, a shell nor an eBPF program.
 
@@ -68,7 +67,7 @@ The certificate CSI volume belongs to a separate pod because certificate issuanc
 
 The sidecar has no readiness, startup or liveness probe that gates FRR. It exposes diagnostic availability through RPCs and metrics. A sidecar process crash can still affect aggregate pod readiness and rollout progress. An image change recreates the entire fabric-router pod, so sidecar releases must follow the [routing rollout procedure](operations.md#rollout).
 
-The node runs with the socket group and only the raw-socket capability it needs. The gateway and janitor have separate identities: the gateway can update query status but cannot delete queries; the janitor can delete them but cannot execute diagnostics or write their status. The janitor uses UID/resource-version preconditions to avoid deleting a replacement object.
+The node runs with the socket group and only the raw-socket capability it needs. The gateway can update query status and delete a `FabricQuery`, but cannot edit a spec or create one. Its garbage collector deletes only queries past retention plus grace, and does so with a UID precondition so that it never removes a replacement object.
 
 ## Source and validation map
 

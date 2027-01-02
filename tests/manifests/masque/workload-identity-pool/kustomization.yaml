@@ -1,0 +1,18 @@
+# A workload identity pool for the lab's VPC ns10/10, apart from the ranges
+# of its grant authority ledger in tests/edgeconformance (fd00:ed9e:500::/80
+# and fd00:ed9e:501::/80), under the lab's traffic policies. It is a render
+# fixture: the VPC's UID is known only in a live cell, so the placeholder
+# stays. A live apply must patch the real UID first, since vpcRef.uid is
+# immutable and a pool applied with zeros has to be deleted and created
+# again.
+namespace: ns10
+resources:
+  - ../../../../config/masque/workload-identity-pool
+patches:
+  - target: {kind: EdgeService, name: masque-workload-identity}
+    patch: |-
+      - {op: replace, path: /spec/vpcRef/name, value: "10"}
+      - {op: replace, path: /spec/prefixes, value: ["fd00:ed9e:600::/80"]}
+      - {op: replace, path: /spec/clientPool, value: "fd00:ed9e:601::/120"}
+      - {op: replace, path: /spec/trafficPolicy/ingressPolicyRef/name, value: lab-ingress}
+      - {op: replace, path: /spec/trafficPolicy/egressPolicyRef/name, value: lab-egress}

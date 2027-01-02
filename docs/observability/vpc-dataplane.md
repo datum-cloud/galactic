@@ -123,15 +123,16 @@ datapath dropped, inbound and outbound. Every named reason is always
 emitted, at zero when unused, plus `unknown_<n>` for an index the binary
 has no name for.
 
-| Reason group       | Values                                                                                                                           | Usually means                                                                                     |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Unknown SID        | `unknown_function`, `unknown_argument`                                                                                           | Traffic for a VRF or Argument this node no longer, or never, registered: stale routes elsewhere   |
-| Malformed          | `malformed_inner`, `unknown_inner_version`, `unexpected_nexthdr`, `unsupported_behavior`, `strip_failed`                         | Bad or unsupported packets; a sustained rate is a bug                                             |
-| FIB / forwarding   | `fib_lookup_failed`, `fib_no_neigh`, `fib_unreachable`, `fib_frag_needed`, `redirect_failed`                                     | Kernel route or neighbor missing for the inner destination                                        |
-| Egress             | `egress_route_encap_failed`, `egress_route_fib_lookup_failed`, `egress_route_redirect_failed`, `public_uplink_redirect_failed`   | Tenant traffic leaving the node couldn't be encapsulated or sent                                  |
-| Service routes     | `service_route_denied`, `service_route_redirect_failed`                                                                          | A private service route refused the sender, or its redirect to the target failed                  |
-| IPv4 VIP           | `vip_xlat_failed`, `vip_ipv4_fragment`, `vip_udp_no_checksum`, `vip_ipv4_backend`, `vip_ttl_exceeded`                            | An IPv4 VIP packet was untranslatable; `vip_ipv4_backend` means a pre-translation router          |
-| Edge listener      | `listener_unmatched_egress`                                                                                                      | An Edge public listener sent traffic other than a VIP reply or a translatable error about one     |
+| Reason group       | Values                                                                                                                                                      | Usually means                                                                                   |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Unknown SID        | `unknown_function`, `unknown_argument`                                                                                                                      | Traffic for a VRF or Argument this node no longer, or never, registered: stale routes elsewhere |
+| Malformed          | `malformed_inner`, `unknown_inner_version`, `unexpected_nexthdr`, `unsupported_behavior`, `strip_failed`                                                    | Bad or unsupported packets; a sustained rate is a bug                                           |
+| FIB / forwarding   | `fib_lookup_failed`, `fib_no_neigh`, `fib_unreachable`, `fib_frag_needed`, `redirect_failed`                                                                | Kernel route or neighbor missing for the inner destination                                      |
+| Egress             | `egress_route_encap_failed`, `egress_route_fib_lookup_failed`, `egress_route_redirect_failed`, `public_uplink_redirect_failed`, `egress_ecmp_group_missing` | Tenant traffic leaving the node couldn't be encapsulated or sent                                |
+| Service routes     | `service_route_denied`, `service_route_redirect_failed`, `service_route_fragment`                                                                           | Refused sender, failed redirect, or a fragment whose first fragment was not seen                |
+| IPv4 VIP           | `vip_xlat_failed`, `vip_ipv4_fragment`, `vip_udp_no_checksum`, `vip_ipv4_backend`, `vip_ttl_exceeded`                                                       | An IPv4 VIP packet was untranslatable; `vip_ipv4_backend` means a pre-translation router        |
+| Edge listener      | `listener_unmatched_egress`                                                                                                                                 | An Edge public listener sent traffic other than a VIP reply or a translatable error about one   |
+| Neighbor Discovery | `router_solicitation_rate_limited`                                                                                                                          | A workload link sent Router Solicitations faster than its allowance; see `rs_limit_table`       |
 
 ```promql
 sum by (node, reason) (rate(galactic_usid_drops_total[5m])) > 0
@@ -168,6 +169,9 @@ max by (node, block) (galactic_usid_block_argument_utilization_ratio) > 0.8
 
 - **Tenant got an ICMP error back:** `too_big_sent_ipv6`,
   `frag_needed_sent_ipv4`.
+- **The sender of a packet too big for a tenant's interface got an ICMP
+  error back:** `too_big_sent_inbound_ipv6`,
+  `frag_needed_sent_inbound_ipv4`.
 - **Dropped without an ICMP error (black-hole risk):** `dropped_no_df`,
   `dropped_icmp_error`, `rate_limited`, `no_gateway`, `build_failed`.
 
@@ -176,7 +180,7 @@ max by (node, block) (galactic_usid_block_argument_utilization_ratio) > 0.8
 sum by (node, result) (rate(galactic_usid_tcp_mss_clamp_syns_total{result!~"clamped_.*|within_limit"}[5m]))
 
 # PMTU drops with no ICMP error, the case that stalls connections silently
-sum by (node, result) (rate(galactic_usid_pmtu_packets_total{result!~"too_big_sent_ipv6|frag_needed_sent_ipv4"}[5m]))
+sum by (node, result) (rate(galactic_usid_pmtu_packets_total{result!~"(too_big|frag_needed)_sent_.*"}[5m]))
 
 # Clamp off for a family
 galactic_usid_tcp_mss_clamp_limit_bytes == 0

@@ -10,7 +10,7 @@ External mode uses the hosted service's images, `ghcr.io/datum-cloud/tailnet-con
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
 | `config/tailnet/external`                    | Namespace `tailnet-external`, ServiceAccount `tailnet-provider`, the `tailnet-provider` StatefulSet (2 replicas, `--mode=external`), its headless Service, the `EdgeProvider` `tailnet-external`, and the provider's report RBAC and admission policy | Nothing                                                           |
 | `config/tailnet/external/approval`           | The `EdgeProviderApproval` of `tailnet-external`                                                                                                                                                                                                      | Nothing. Include it once you decide to approve the provider       |
-| `config/tailnet/components/external-control` | `--external-provider` and `--external-provider-namespace` on `tailnet-control`, the reconciler's RBAC, and the widened `tailnet-control-writes` admission policy                                                                                      | `config/tailnet` and `config/tailnet/control` in the same overlay |
+| `config/tailnet/components/external-control` | `--external-provider` and `--external-provider-namespace` on `tailnet-control`, the reconciler's RBAC and the policies bounding its RoleBindings, and the widened `tailnet-control-writes` admission policy                                           | `config/tailnet` and `config/tailnet/control` in the same overlay |
 
 Applying `config/tailnet/external` approves nothing: core refuses the provider's attachments until `config/tailnet/external/approval` is applied. Until then the provider pods can't create their `EdgeInstance`s: they keep running, log that the create is forbidden, retry with backoff and report not ready. They register at their next retry, at most 30 seconds after the approval, and become ready without restarting.
 
@@ -18,12 +18,12 @@ Applying `config/tailnet/external` approves nothing: core refuses the provider's
 
 The provider pod needs nothing from its node. It has no host namespace, hostPath, `NET_ADMIN` or BPF access, and drops every capability. Unlike the hosted provider it mounts no `tailnet-control` token or CA: its engines dial out to the tailnet's control server.
 
-| ServiceAccount                      | Reads                                                                                                                                                               | Writes                                                                                                                                                                                                     |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tailnet-external/tailnet-provider` | `EdgeService`s and `ExternalTailnet`s in every namespace; Secrets in `tailnet-external` only, which hold nothing but the auth key copies                            | Its `ExternalTailnetReport`s, held to its own pod by the `tailnet-external-reports` policy; the spec of `ExternalTailnetPeer`s in `tailnet-external`; and what the core provider role grants once approved |
-| `tailnet-system/tailnet-control`    | Beyond the hosted grants: `ExternalTailnet`s, `ExternalTailnetReport`s, `ExternalTailnetPeer`s, `EdgeAttachment`s, `VPCAttachment`s, and Secrets in every namespace | `ExternalTailnet` status and finalizers, each `ExternalTailnet`'s `EdgeService`; in `tailnet-external` only, the auth key copies, `ExternalTailnetPeer` status, and the deletion of a link's peers         |
+| ServiceAccount                      | Reads                                                                                                                                                               | Writes                                                                                                                                                                                                                                                                    |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tailnet-external/tailnet-provider` | `EdgeService`s and `ExternalTailnet`s in every namespace; Secrets in `tailnet-external` only, which hold nothing but the auth key copies                            | Its `ExternalTailnetReport`s, held to its own pod by the `tailnet-external-reports` policy; the spec of `ExternalTailnetPeer`s in `tailnet-external`; and what the core provider role grants once approved                                                                |
+| `tailnet-system/tailnet-control`    | Beyond the hosted grants: `ExternalTailnet`s, `ExternalTailnetReport`s, `ExternalTailnetPeer`s, `EdgeAttachment`s, `VPCAttachment`s, and Secrets in every namespace | `ExternalTailnet` status and finalizers, each `ExternalTailnet`'s `EdgeService`; in `tailnet-external` only, the auth key copies, `ExternalTailnetPeer` status, and the deletion of peers; its own auth key RoleBinding in each namespace that holds an `ExternalTailnet` |
 
-`tailnet-control` reads Secrets in every namespace because each `ExternalTailnet` names its auth key Secret in its own namespace, and the reconciler watches those Secrets for changes. The watch asks for metadata only, but RBAC cannot grant less than read.
+`tailnet-control` holds read on Secrets in every namespace for one more release ([upgrade](#upgrade-from-the-cluster-wide-secret-grant)). Its narrower grant is already in place. It gains get on a namespace's Secrets when an `ExternalTailnet` is created there, through a RoleBinding it makes for itself, and loses it with the last one. The `tailnet-control-auth-key-reader` admission policy refuses it any other RoleBinding. Nobody has to create the RoleBinding by hand. [Reconciler](external-tailnet.md#reconciler) describes the grant.
 
 RBAC lets `tailnet-control` write `EdgeService`s in every namespace, so the `tailnet-control-writes` admission policy is what holds it to its own provider's. In `config/tailnet` the policy admits only the hosted provider, `tailnet`. `components/external-control` patches the same policy where the overlay applies it, so it also admits `EdgeService`s whose `providerRef` is `tailnet-external`, outside `galactic-system`. A cell gets the external writes only by including the component. The component copies the base policy's other cases, so an edit to `config/tailnet/policies.yaml` is made in the component too.
 
@@ -177,7 +177,7 @@ Each instance's state is in `status.instances`, and its `ExternalTailnetReport` 
 
 ## Rotate the auth key
 
-The key copy follows the source Secret. To rotate:
+The key copy follows the source Secret within a minute. To rotate:
 
 1. Issue a new key in the admin console with the same properties and tags.
 2. Replace the value in the source Secret:
@@ -187,11 +187,25 @@ The key copy follows the source Secret. To rotate:
      --dry-run=client -o yaml | kubectl apply -f -
    ```
 
-3. Revoke the old key once `Registered` is True.
+3. Wait a minute for the copy, then revoke the old key once `Registered` is True.
 
 Rotation leaves registered instances running: tagged nodes don't expire, and a revoked auth key doesn't remove the nodes it registered. An instance that registers later, such as a restarted pod, uses the new key. Rotate before the old key expires, or a restarted instance can't register and reports `CredentialsRejected`.
 
 Changing `tags` makes every instance log out and register again with the new tags. The new key must carry them.
+
+## Upgrade from the cluster-wide Secret grant
+
+Earlier versions of `tailnet-control` watch Secrets in every namespace and exit when they cannot. The grant therefore narrows over two releases:
+
+1. This release adds the per-namespace RoleBindings and their admission policies, and keeps the cluster-wide grant. Either version of `tailnet-control` runs with it, in any order. Check that each namespace holding an `ExternalTailnet` has its RoleBinding:
+
+   ```sh
+   kubectl get rolebindings -A --field-selector metadata.name=tailnet-control-auth-key-reader
+   ```
+
+2. The next release drops the cluster-wide grant. Install it only once the first release's `tailnet-control` runs in the cell.
+
+To roll back from the second release, go to the first. To roll back from the first to an earlier bundle, also delete the RoleBindings the command above lists, because earlier versions neither use nor remove them.
 
 ## Unlink a tailnet
 

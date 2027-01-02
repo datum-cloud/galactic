@@ -35,6 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -88,6 +89,9 @@ type coreFixture struct {
 	// connector: Retire ends the current one and the next Authorize issues
 	// a successor, as the production authority does once core releases.
 	issued map[string]int
+	// onRouteStatus, when set, runs before each EdgeRoute status write of
+	// galactic-controller.
+	onRouteStatus func(*galacticv1alpha1.EdgeRoute)
 }
 
 func startCore(t *testing.T) *coreFixture {
@@ -219,7 +223,7 @@ func (f *coreFixture) startController() {
 	mgr, err := ctrl.NewManager(as, ctrl.Options{
 		Scheme: f.scheme, Metrics: metricsserver.Options{BindAddress: "0"},
 		Cache:      cache.Options{ByObject: edgeroute.LeaseCache()},
-		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)}, NewClient: f.controllerClient,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -242,6 +246,25 @@ func (f *coreFixture) startController() {
 			t.Errorf("manager: %v", err)
 		}
 	})
+}
+
+// controllerClient is galactic-controller's client, with onRouteStatus before
+// its EdgeRoute status writes.
+func (f *coreFixture) controllerClient(cfg *rest.Config, opts client.Options) (client.Client, error) {
+	c, err := client.NewWithWatch(cfg, opts)
+	if err != nil {
+		return nil, err
+	}
+	return interceptor.NewClient(c, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client,
+		sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		f.mu.Lock()
+		on := f.onRouteStatus
+		f.mu.Unlock()
+		if rt, ok := obj.(*galacticv1alpha1.EdgeRoute); ok && on != nil {
+			on(rt)
+		}
+		return c.SubResource(sub).Update(ctx, obj, opts...)
+	}}), nil
 }
 
 // startNode runs the node stand-in on coreNode: it programs every
@@ -458,6 +481,8 @@ func (f *coreFixture) adapter(t testing.TB, pod, tokenPod *corev1.Pod) *Adapter 
 		Claims: &claim.Instance{ID: rand.Text(), Clock: timing.BootClock, Params: shortParams,
 			Store: provider.InstanceStore{Client: c, Namespace: coreProviderNS, Duration: shortParams.Duration}},
 		Renew: 300 * time.Millisecond, Retry: 50 * time.Millisecond, Prepare: 20 * time.Second, Idle: time.Hour,
+		// No router runs here, so no route is ever published.
+		Hold: time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -758,20 +783,15 @@ func (f *coreFixture) checkPrefixNotGranted(t *testing.T, a *Adapter, credential
 	if err := f.admin.List(context.Background(), &routes); err != nil {
 		t.Fatal(err)
 	}
-	// Core refuses the claim on the route the adapter wrote, so the route
-	// exists: finding none would make the checks below vacuous.
-	found := 0
+	// Admit's PrefixNotGranted error proves that core refused the route.
+	// Core can reap the released route before this list, so an empty list is valid.
 	for _, rt := range routes.Items {
 		if rt.Spec.Prefix != prefix {
 			continue
 		}
-		found++
 		if rt.Status.Accepted != nil || rt.Spec.Claim == nil || !rt.Spec.Claim.Released {
 			t.Fatalf("a refused route is accepted or still claimed: %+v %+v", rt.Spec.Claim, rt.Status.Accepted)
 		}
-	}
-	if found != 1 {
-		t.Fatalf("found %d routes for %s, want the 1 refused claim", found, prefix)
 	}
 }
 

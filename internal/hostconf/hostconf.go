@@ -88,6 +88,13 @@ type HostConf struct {
 	// uplink entry for the DSR reply redirect.
 	EBPFInterfaces string `json:"ebpf_interfaces,omitempty"`
 
+	// EBPFPublicInterface is this node's public interface, one of
+	// EBPFInterfaces, as the installer resolved it from
+	// GALACTIC_CNI_EBPF_PUBLIC_INTERFACE for this node. Empty when none is
+	// named. The BGP plugin needs it for the same reason as EBPFInterfaces:
+	// it picks where a DSR backend's reply leaves.
+	EBPFPublicInterface string `json:"ebpf_public_interface,omitempty"`
+
 	// DANDir is where the tap master plugin writes Directly Attachable Network
 	// files. The installer writes it from its own environment for the same
 	// reason as the fields above. A per-pod CNI invocation sees none of the

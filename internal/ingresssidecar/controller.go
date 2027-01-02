@@ -142,6 +142,7 @@ func RunStartup(ctx context.Context, reader client.Reader, store *Store, interva
 		delay = min(2*delay, seedRetryMax)
 	}
 
+	store.MarkSeeded()
 	metrics.setStage(StageInventory, StatusRunning)
 	adopted := adoptHostState(ctx, store, metrics)
 	if ctx.Err() != nil {

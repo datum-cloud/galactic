@@ -1,0 +1,7 @@
+# A second MASQUE stack, masque-b, beside the default one
+# (docs/edge/masque-service.md#more-than-one-provider-stack). It composes
+# only the per-stack parts of config/masque: the admission policies and
+# ClusterRoles there are shared and applied once, with the default stack.
+resources:
+  - stack
+  - registration

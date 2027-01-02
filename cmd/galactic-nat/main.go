@@ -32,6 +32,8 @@ const (
 	resourceEgressShards      = "egressshards"
 	resourceBGPAdvertisements = "bgpadvertisements"
 	resourceBGPRouters        = "bgprouters"
+	resourceBGPStaticRoutes   = "bgpstaticroutes"
+	resourceEgressExitRules   = "egressexitrules"
 )
 
 func main() {
@@ -68,6 +70,8 @@ func checkWatchPermissions(mgr ctrl.Manager) {
 		{group: networkAPIGroup, version: networkAPIVersion, resource: resourceEgressShards},
 		{group: networkAPIGroup, version: networkAPIVersion, resource: resourceBGPAdvertisements},
 		{group: networkAPIGroup, version: networkAPIVersion, resource: resourceBGPRouters},
+		{group: networkAPIGroup, version: networkAPIVersion, resource: resourceBGPStaticRoutes},
+		{group: networkAPIGroup, version: networkAPIVersion, resource: resourceEgressExitRules},
 	}
 
 	for _, r := range resources {

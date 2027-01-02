@@ -22,6 +22,9 @@ For tasks in `deploy/containerlab/`, also read its local `AGENTS.md`.
 
 ## Development and code standards
 
+For how to branch, validate, write commits and open a pull request, follow
+[Contributing as an agent](docs/development/agents.md).
+
 Follow [coding conventions](docs/development/conventions.md) and the
 [development guide](docs/development/README.md). The Taskfile and workflows are
 the source of truth for commands and tool versions.
@@ -33,13 +36,14 @@ task test:unit-root # real-kernel tests in a privileged development environment
 task test:e2e       # Kind lifecycle test
 task test:alerts    # promtool alert tests
 task lint          # Go and YAML checks
-task ci            # required before every PR: lint, build, unit, e2e
+task ci            # lint, build, unit, e2e; humans run it before a PR
 ```
 
-Run the additional checks appropriate to the changed subsystem. Report skipped
-or unavailable checks explicitly. The unprivileged suite does not establish
-kernel datapath correctness, and a lab result does not establish production
-qualification.
+Agents follow [Contributing as an agent](docs/development/agents.md): focused
+local checks, then GitHub CI. Run the additional checks appropriate to the
+changed subsystem. Report skipped or unavailable checks explicitly. The
+unprivileged suite does not establish kernel datapath correctness, and a lab
+result does not establish production qualification.
 
 - Keep Go formatting and imports consistent with `.golangci.yaml`.
 - Never hand-edit committed protobuf bindings (`*.pb.go`, `*_grpc.pb.go`).
@@ -86,6 +90,41 @@ correct dispatcher configuration; consult [XDP mode](docs/operations/xdp-attach-
 Production images and the configuration bundle are published by
 `.github/workflows/publish.yaml` using per-component Dockerfiles. `task build`
 does not publish a release. The CNI Dockerfile is also used by the e2e test.
+
+## Pull requests and the issue reference check
+
+Every pull request must pass the `Issue reference` check
+([`require-issue.yaml`](.github/workflows/require-issue.yaml), logic in
+[`check-issue-reference.sh`](.github/scripts/check-issue-reference.sh)). Before
+opening a PR, make sure an issue exists for the work, then:
+
+1. Reference it in the PR title or description, for example `Fixes #123` or
+   `Refs #123`. A full `github.com/<owner>/<repo>/issues/<N>` URL also works.
+2. Assign the issue to the PR author (the account that opens the PR). The check
+   fails when the issue is unassigned or assigned to someone else. Assignment
+   also tells humans and agents that someone is working on a resolution now, so
+   assign the issue when you start the work, not when you open the PR, and do
+   not start an issue that is assigned to someone else.
+3. Keep the issue open. A closed issue fails the check.
+4. Reference a task, not an Epic. An issue of type Epic is rejected; use one of
+   its child issues. Pull requests are not accepted as references.
+5. Reference an issue in this repository. The workflow token reads only this
+   repository, so an issue in another repository cannot be verified and fails.
+   Cross-repository references are fine as extra context if a same-repository
+   issue is also referenced.
+
+The check passes as soon as any one reference qualifies. If no issue exists,
+open one with the `open-issue` skill first; do not open a PR to get around the
+check.
+
+A PR is reviewed only when it is marked ready for review and every check,
+including this one, has passed. Keep it in draft until then.
+
+Editing the PR title or description re-runs the check, so fixing a bad
+reference needs no new push. Assigning the issue does not trigger it: after
+assigning, re-run the `Issue reference` check (`gh run rerun --failed` on its
+run, or edit the PR description). Renovate, Dependabot and Polylane PRs are
+exempt. Do not weaken the script or exempt more authors to get a green run.
 
 ## Documentation changes
 

@@ -4,14 +4,14 @@
 
 ## Responsibilities
 
-| Process                                  | Responsibility                                                                                                                                                                                                                                       |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| NSO cell manager                         | VPC, subnet-status and attachment reconciliation, attachment identifiers and NetworkAttachmentDefinitions when Galactic integration is enabled                                                                                                       |
-| `galactic-controller --role=cell`        | TrafficPolicy admission, default policies and binding resolution; pod-interface injection; projection of BGP programming status to attachments and NSO interfaces/claims; [running instances' attachment state](../observability/vpc-attachments.md) |
-| `galactic-controller --role=cell --edge` | The cell role plus admission, allocation and draining of Edge attachments, acceptance/revocation of Edge route claims, and public listeners: ingress gVPCs, `EdgeListener` admission and status                                                      |
-| `galactic-controller --role=fabric`      | Central NetworkFabricIdentity allocation using the federation hub and platform IPAM                                                                                                                                                                  |
-| `galactic-router`                        | Node BGP and traffic-policy programming and node-owned status                                                                                                                                                                                        |
-| `galactic-edge`                          | Node-side Edge attachment programming, fencing and release                                                                                                                                                                                           |
+| Process                                  | Responsibility                                                                                                                                                                                                                                                                                                |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| NSO cell manager                         | VPC, subnet-status and attachment reconciliation, attachment identifiers and NetworkAttachmentDefinitions when Galactic integration is enabled                                                                                                                                                                |
+| `galactic-controller --role=cell`        | TrafficPolicy admission, default policies and binding resolution; pod-interface injection; projection of BGP programming status to attachments and NSO interfaces/claims; certification of a proxy attachment's node from its pod; [running instances' attachment state](../observability/vpc-attachments.md) |
+| `galactic-controller --role=cell --edge` | The cell role plus admission, allocation and draining of Edge attachments, acceptance/revocation of Edge route claims, and public listeners: ingress gVPCs, `EdgeListener` admission and status                                                                                                               |
+| `galactic-controller --role=fabric`      | Central NetworkFabricIdentity allocation using the federation hub and platform IPAM                                                                                                                                                                                                                           |
+| `galactic-router`                        | Node BGP and traffic-policy programming and node-owned status                                                                                                                                                                                                                                                 |
+| `galactic-edge`                          | Node-side Edge attachment programming, fencing and release                                                                                                                                                                                                                                                    |
 
 The ownership split above is reflected in `cmd/galactic-controller/main.go` (`SetupCloud`, `Setup`) and `fabric.go`. The [API consolidation migration](../operations/migrations/galactic-api-consolidation.md) describes the transition from the previous cloud controller. Do not run two attachment writers during that transition.
 
@@ -49,11 +49,26 @@ Logging takes `--log-level` (`LOG_LEVEL`) and the standard `--zap-*` flags; see 
 2. Install cert-manager if the cell does not already provide it.
 3. Apply `kubectl apply -k config/galactic-controller/` for the ServiceAccount and RBAC.
 4. Apply the deployment and webhook resources from `config/galactic-controller/base/` through the cell's deployment configuration.
-5. Verify both replicas become ready and admission succeeds before enabling node policy enforcement. Use the [traffic-policy rollout](../traffic-policy/rollout.md) for audit, enforcement and rollback.
+5. Verify the replica becomes ready and admission succeeds before enabling node policy enforcement. Use the [traffic-policy rollout](../traffic-policy/rollout.md) for audit, enforcement and rollback.
 
-Admission fails closed. Deploy the webhook with its serving Deployment, and keep its certificates and Service reachable. Neither the controller nor its CRDs are installed by the root `config/` kustomization.
+Admission fails closed, and the Deployment runs one replica: while its pod restarts or is rescheduled, `TrafficPolicy` writes and pod creation that needs a VPC interface are refused until the pod is ready. Deploy the webhook with its serving Deployment, and keep its certificates and Service reachable. Neither the controller nor its CRDs are installed by the root `config/` kustomization.
 
 For `--edge`, first install the Edge prerequisites in `config/galactic-edge/` and its node agent on eligible nodes. Apply the bundle's CRDs (`config/crd/`) and `config/galactic-edge/`, with its RBAC, before rolling out a controller image that serves public listeners: without the `EdgeListener` CRD the controller logs that it does not start the listener controllers and runs the rest, and without the RBAC its caches cannot sync. A deleting attachment is held until the node reports `Released` or the node is removed. See [Edge troubleshooting](../edge/troubleshooting.md) and the [provider contract](../edge/provider-contract.md) for ownership and timing requirements.
+
+### Keeping the controllers off control-plane nodes
+
+The `galactic-controller`, `fabric-router-controller` and `fabric-api` bases each run one replica and set no node affinity, pod affinity or anti-affinity, so they make no choice about control-plane placement. On a cluster whose control-plane nodes are untainted, the replica can land on one.
+
+To keep the pods off control-plane nodes, add the opt-in `config/components/avoid-control-plane` component to the overlay that includes the base. It adds a required node affinity to the three Deployments that excludes nodes carrying the `node-role.kubernetes.io/control-plane` label:
+
+```yaml
+resources:
+  - ../../config/galactic-controller/base
+components:
+  - ../../config/components/avoid-control-plane
+```
+
+The component replaces a Deployment's `affinity`, so if an overlay already patches one, merge the two. The bases themselves stay unchanged. The component affects only these three Deployments and is safe to include with any subset of the bases.
 
 ### Rolling back the cell role
 

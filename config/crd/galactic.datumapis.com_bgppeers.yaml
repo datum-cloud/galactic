@@ -559,6 +559,16 @@ spec:
                     maximum: 600
                     minimum: 0
                     type: integer
+                  bfdProfile:
+                    description: |-
+                      BFDProfile turns BFD on for the session with the named profile from
+                      the class's FRRRouterParameters spec.bfdProfiles. BFD detects a dead
+                      neighbor in detectMultiplier × the negotiated interval instead of
+                      the BGP hold time. Unset runs no BFD session.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
+                    type: string
                   connectRetrySeconds:
                     description: |-
                       ConnectRetrySeconds is how long the router waits between attempts to
@@ -578,6 +588,15 @@ spec:
                     maximum: 255
                     minimum: 1
                     type: integer
+                  extendedNextHop:
+                    description: |-
+                      ExtendedNextHop advertises the extended next hop capability (RFC
+                      8950), so a session over IPv6 can carry IPv4 unicast routes with IPv6
+                      next hops. A peer whose address is IPv6 needs it to activate IPv4
+                      unicast; without it the routes would carry no usable next hop on an
+                      IPv6-only link. A peer-group member cannot turn off its group's
+                      capability. Unset or false renders nothing.
+                    type: boolean
                 type: object
               updateSource:
                 description: |-

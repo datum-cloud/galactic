@@ -88,9 +88,12 @@ type BGPAdvertisement struct {
 }
 
 // BGPAdvertisementSpec defines the desired advertisement state.
-// At least one of prefixes, redistribute, or originateFrom must be specified.
+// At least one of prefixes, redistribute, originateFrom, or aggregation must
+// be specified, except on an EVPN advertisement bound to a VRF by vrfID. Such
+// an advertisement records a VPC attachment whose guest may manage its own
+// addressing, so it can hold no prefixes and originate nothing.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.prefixes) && self.prefixes.size() > 0) || (has(self.redistribute) && self.redistribute.size() > 0) || has(self.originateFrom) || has(self.aggregation)",message="at least one of prefixes, redistribute, originateFrom, or aggregation must be specified"
+// +kubebuilder:validation:XValidation:rule="(has(self.prefixes) && self.prefixes.size() > 0) || (has(self.redistribute) && self.redistribute.size() > 0) || has(self.originateFrom) || has(self.aggregation) || (self.addressFamily.afi == 'l2vpn' && self.addressFamily.safi == 'evpn' && has(self.vrfID))",message="at least one of prefixes, redistribute, originateFrom, or aggregation must be specified, unless an EVPN advertisement sets vrfID"
 // +kubebuilder:validation:XValidation:rule="!has(self.aggregation) || ((!has(self.prefixes) || self.prefixes.size() == 0) && (!has(self.redistribute) || self.redistribute.size() == 0) && !has(self.originateFrom))",message="aggregation cannot be combined with prefixes, redistribute, or originateFrom"
 // +kubebuilder:validation:XValidation:rule="!has(self.aggregation) || !isCIDR(self.aggregation.prefix) || (self.addressFamily.afi == 'ipv4' && cidr(self.aggregation.prefix).ip().family() == 4) || (self.addressFamily.afi == 'ipv6' && cidr(self.aggregation.prefix).ip().family() == 6)",message="aggregation prefix must be in the advertisement's unicast address family"
 type BGPAdvertisementSpec struct {
@@ -108,7 +111,8 @@ type BGPAdvertisementSpec struct {
 	AddressFamily AddressFamily `json:"addressFamily"`
 
 	// Prefixes is the list of CIDR prefixes to advertise.
-	// At least one of Prefixes, Redistribute, or OriginateFrom must be specified.
+	// At least one of Prefixes, Redistribute, OriginateFrom, or Aggregation must
+	// be specified, unless an EVPN advertisement sets VRFID.
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
 	// +listType=set
@@ -153,6 +157,16 @@ type BGPAdvertisementSpec struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	LocalPreference *int32 `json:"localPreference,omitempty"`
+
+	// MED sets the BGP MULTI_EXIT_DISC attribute on all advertised prefixes; the
+	// lower value is preferred. Unlike localPreference it crosses an eBGP session
+	// to the immediate neighbor AS, where the decision process compares it among
+	// paths from that AS, after local preference and AS path length. It is not
+	// passed on over a further eBGP hop. Honored by the galactic-router
+	// implementation only.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	MED *int32 `json:"med,omitempty"`
 
 	// VRFID is the PoP-local VRF identifier this advertisement's SRv6 SID
 	// resolves into, carried in the SID's 12-bit Argument field, so it ranges

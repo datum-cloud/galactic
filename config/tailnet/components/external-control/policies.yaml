@@ -1,0 +1,72 @@
+# Two policies hold tailnet-control's RoleBindings. The API server looks up
+# paramKind objects before it reads matchConditions, so a policy that denies
+# when it finds none refuses every writer it matches. The one that looks for
+# an ExternalTailnet therefore matches one RoleBinding name only.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tailnet-control-rolebindings
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [rolebindings]
+  matchConditions:
+    - name: tailnet-control
+      expression: request.userInfo.username == 'system:serviceaccount:tailnet-system:tailnet-control'
+  validations:
+    - expression: >-
+        object.metadata.name == 'tailnet-control-auth-key-reader' &&
+        object.roleRef.kind == 'ClusterRole' &&
+        object.roleRef.name == 'tailnet-control-auth-key-reader' &&
+        has(object.subjects) && object.subjects.size() == 1 &&
+        object.subjects[0].kind == 'ServiceAccount' &&
+        object.subjects[0].namespace == 'tailnet-system' &&
+        object.subjects[0].name == 'tailnet-control'
+      message: >-
+        tailnet-control binds only tailnet-control-auth-key-reader, and only
+        to itself
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tailnet-control-rolebindings
+spec:
+  policyName: tailnet-control-rolebindings
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tailnet-control-auth-key-reader
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: galactic.datumapis.com/v1alpha1
+    kind: ExternalTailnet
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [rolebindings]
+        resourceNames: [tailnet-control-auth-key-reader]
+  validations:
+    - expression: params != null
+      message: >-
+        tailnet-control-auth-key-reader is bound only in a namespace that
+        holds an ExternalTailnet
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tailnet-control-auth-key-reader
+spec:
+  policyName: tailnet-control-auth-key-reader
+  paramRef:
+    selector: {}
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]

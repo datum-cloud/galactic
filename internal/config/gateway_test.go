@@ -5,6 +5,8 @@
 package config
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -61,6 +63,9 @@ func TestGatewayConfigEnvOverride(t *testing.T) {
 	}
 }
 
+// testWorkerSocket is a galactic-worker socket path.
+const testWorkerSocket = "/run/galactic-worker/worker.sock"
+
 func TestGatewayConfigValidate(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -71,6 +76,26 @@ func TestGatewayConfigValidate(t *testing.T) {
 			name:    testCaseMissingNodeName,
 			envVars: map[string]string{EnvGatewayPublicInterface: testGatewayIface, EnvGatewaySRv6Address: testGatewaySRv6},
 			wantErr: testErrNodeNameRequired,
+		},
+		{
+			// The Local handoff takes its packets from a dispatcher slot's
+			// metadata (#1438).
+			name: "worker socket needs the dispatcher",
+			envVars: map[string]string{
+				EnvGatewayNodeName:        testGatewayNodeName,
+				EnvGatewayPublicInterface: testGatewayIface,
+				EnvGatewayWorkerSocket:    testWorkerSocket,
+				EnvGatewayXDPAttach:       GatewayXDPAttachDirect,
+			},
+			wantErr: EnvGatewayWorkerSocket + " needs",
+		},
+		{
+			name: "worker socket with the dispatcher",
+			envVars: map[string]string{
+				EnvGatewayNodeName:        testGatewayNodeName,
+				EnvGatewayPublicInterface: testGatewayIface,
+				EnvGatewayWorkerSocket:    testWorkerSocket,
+			},
 		},
 		{
 			name:    "missing public interface",
@@ -345,5 +370,111 @@ func TestGatewayConfigProjectServices(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestGatewayConfigProjectVIPPrefixesLimit: the pool fits the
+// NetworkGateway status field it is published in.
+func TestGatewayConfigProjectVIPPrefixesLimit(t *testing.T) {
+	t.Setenv(EnvGatewayNodeName, testGatewayNodeName)
+	t.Setenv(EnvGatewayDatapathEnabled, "false")
+	t.Setenv(EnvGatewayProjectServices, "true")
+	t.Setenv(EnvGatewayNamespace, DefaultNamespace)
+	prefixes := func(n int) string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("2001:db8:%x::/48", i+1)
+		}
+		return strings.Join(out, ",")
+	}
+
+	t.Setenv(EnvGatewayProjectVIPPrefixes, prefixes(MaxGatewayProjectVIPPrefixes))
+	if err := NewGatewayConfig().Validate(); err != nil {
+		t.Fatalf("Validate with %d prefixes: %v", MaxGatewayProjectVIPPrefixes, err)
+	}
+	t.Setenv(EnvGatewayProjectVIPPrefixes, prefixes(MaxGatewayProjectVIPPrefixes+1))
+	if err := NewGatewayConfig().Validate(); err == nil || !strings.Contains(err.Error(), "more than the 16") {
+		t.Fatalf("Validate with %d prefixes = %v, want an error naming the limit", MaxGatewayProjectVIPPrefixes+1, err)
+	}
+}
+
+// Interface names and an error fragment for the public interface tests.
+const (
+	testPublicA   = "up0"
+	testPublicB   = "up1"
+	errEmptyEntry = "empty entry"
+)
+
+// TestGatewayConfigPublicInterfaces covers the list setting, its one-entry
+// alias, and the forms Validate rejects.
+func TestGatewayConfigPublicInterfaces(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		want    []string
+		wantErr string
+	}{
+		{
+			name: "list", env: map[string]string{EnvGatewayPublicInterfaces: "up0, up1"},
+			want: []string{testPublicA, testPublicB},
+		},
+		{
+			name: "one-entry list", env: map[string]string{EnvGatewayPublicInterfaces: testPublicA},
+			want: []string{testPublicA},
+		},
+		{name: "singular alias", env: map[string]string{EnvGatewayPublicInterface: testPublicA}, want: []string{testPublicA}},
+		{
+			name:    "both set",
+			env:     map[string]string{EnvGatewayPublicInterface: testPublicA, EnvGatewayPublicInterfaces: "up0,up1"},
+			wantErr: "not both",
+		},
+		{name: errEmptyEntry, env: map[string]string{EnvGatewayPublicInterfaces: "up0,,up1"}, wantErr: errEmptyEntry},
+		{name: "trailing comma", env: map[string]string{EnvGatewayPublicInterfaces: "up0,"}, wantErr: errEmptyEntry},
+		{
+			name:    "duplicate entry",
+			env:     map[string]string{EnvGatewayPublicInterfaces: "up0,up1, up0"},
+			wantErr: "more than once",
+		},
+		{name: "neither set", env: map[string]string{}, wantErr: "public interface is required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvGatewayNodeName, testGatewayNodeName)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			cfg := NewGatewayConfig()
+			err := cfg.Validate()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Validate() = %v, want an error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate() = %v", err)
+			}
+			if !slices.Equal(cfg.PublicInterfaces, tt.want) {
+				t.Errorf("PublicInterfaces = %v, want %v", cfg.PublicInterfaces, tt.want)
+			}
+		})
+	}
+}
+
+// TestGatewayConfigPublicInterfacesFlag: the list flag sets PublicInterfaces.
+func TestGatewayConfigPublicInterfacesFlag(t *testing.T) {
+	t.Setenv(EnvGatewayNodeName, testGatewayNodeName)
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String("gateway-public-interfaces", "", "")
+	if err := flags.Set("gateway-public-interfaces", "up0,up1"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := NewGatewayConfig()
+	cfg.BindFlags(flags)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	if want := []string{testPublicA, testPublicB}; !slices.Equal(cfg.PublicInterfaces, want) {
+		t.Errorf("PublicInterfaces = %v, want %v", cfg.PublicInterfaces, want)
 	}
 }

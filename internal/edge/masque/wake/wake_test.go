@@ -7,6 +7,8 @@ package wake
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -77,49 +79,79 @@ func TestBroadcastWakesEveryWaiter(t *testing.T) {
 	receive(t, third, "the next Fire")
 }
 
+// TestLoopRunsOnWakeupRetryAndDeadline drives a Loop through a wakeup, a
+// failing pass and its retries, the retry that succeeds, and a deadline. Each
+// pass reads its outcome before it reports, and reports that outcome, so the
+// test knows which passes failed: a retry already under way when the test
+// clears the failure still fails, and the test skips it rather than counting
+// it as the one that succeeds.
 func TestLoopRunsOnWakeupRetryAndDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tr := NewTrigger()
-	var passes atomic.Int32
 	var mu sync.Mutex
 	var fail error
 	var deadline time.Time
-	ran := make(chan struct{}, 100)
+	ran := make(chan error, 100)
 	go (&Loop{Trigger: tr, Backoff: Backoff{Min: 10 * time.Millisecond, Max: 20 * time.Millisecond},
 		Deadline: func() time.Time { mu.Lock(); defer mu.Unlock(); return deadline },
 		Pass: func(context.Context) error {
-			passes.Add(1)
-			// Read the error before announcing the pass: the test changes it
-			// as soon as it receives the announcement.
 			mu.Lock()
 			err := fail
 			mu.Unlock()
-			ran <- struct{}{}
+			ran <- err
 			return err
 		}}).Run(ctx)
-	receive(t, ran, "the first pass")
-	quiet(t, ran, "a pass with nothing to wake it")
+	outcome := func(what string) error {
+		t.Helper()
+		select {
+		case err := <-ran:
+			return err
+		case <-time.After(within):
+			t.Fatalf("timed out waiting for %s", what)
+			return nil
+		}
+	}
+	next := func(what string) {
+		t.Helper()
+		_ = outcome(what)
+	}
+	none := func(what string) {
+		t.Helper()
+		select {
+		case <-ran:
+			t.Fatalf("unexpected %s", what)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	next("the first pass")
+	none("a pass with nothing to wake it")
 	tr.Fire()
-	receive(t, ran, "the pass for a wakeup")
+	next("the pass for a wakeup")
 	mu.Lock()
 	fail = errors.New("not yet")
 	mu.Unlock()
 	tr.Fire()
-	receive(t, ran, "the failing pass")
-	receive(t, ran, "the first retry")
-	receive(t, ran, "the second retry")
+	if outcome("the failing pass") == nil {
+		t.Fatal("the pass after the failure was set succeeded")
+	}
+	if outcome("the first retry") == nil {
+		t.Fatal("the first retry succeeded while the failure was set")
+	}
+	next("the second retry")
 	mu.Lock()
 	fail = nil
 	mu.Unlock()
-	receive(t, ran, "the retry that succeeds")
-	quiet(t, ran, "a retry after success")
+	for outcome("the retry that succeeds") != nil {
+	}
+	none("a retry after success")
 	mu.Lock()
 	deadline = time.Now().Add(30 * time.Millisecond)
 	mu.Unlock()
 	tr.Fire()
-	receive(t, ran, "the pass for the new deadline")
-	receive(t, ran, "the pass at the deadline")
+	next("the pass for the new deadline")
+	next("the pass at the deadline")
 }
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -276,7 +308,8 @@ func TestSetResumesAClosedWatchWithoutANewRun(t *testing.T) {
 	set.Start(ctx)
 	eventually(t, "the watch", set.Live)
 	<-tr.C()
-	if err := c.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "first"}}); err != nil {
+	first := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: firstConfigMap}}
+	if err := c.Create(ctx, first); err != nil {
 		t.Fatal(err)
 	}
 	receive(t, tr.C(), "an event that gives the watch its resource version")
@@ -317,7 +350,8 @@ func TestSetFailsClosedWhenAClosedWatchDoesNotReopen(t *testing.T) {
 	set.Start(ctx)
 	eventually(t, "the watch", set.Live)
 	<-tr.C()
-	if err := c.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "first"}}); err != nil {
+	first := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: firstConfigMap}}
+	if err := c.Create(ctx, first); err != nil {
 		t.Fatal(err)
 	}
 	receive(t, tr.C(), "an event that gives the watch its resource version")
@@ -341,6 +375,42 @@ func TestSetFailsClosedWhenAClosedWatchDoesNotReopen(t *testing.T) {
 	b.mu.Unlock()
 	eventually(t, "the watch with a hung reopen to count as down", func() bool { return !set.Live() })
 	close(hang)
+	eventually(t, "the watch to be live again", set.Live)
+	if set.Gen() == gen {
+		t.Fatal("a watch that was down kept its run")
+	}
+	receive(t, tr.C(), "a wakeup for the state after the watch came back")
+}
+
+// TestSetIsLiveAgainAfterAQuickRefusedReopen closes a watch after an event,
+// as a server does, refuses its reopen for a moment, as an apiserver restart
+// does, and then lets it open: the watch resumes and must be live as a new
+// run, though it never hung and its version was kept.
+func TestSetIsLiveAgainAfterAQuickRefusedReopen(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := &breakable{}
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(testScheme(t)).Build(), b.funcs())
+	tr := NewTrigger()
+	set := NewSet(c, tr.Fire, &Watch{List: &corev1.ConfigMapList{}})
+	set.Retry = 10 * time.Millisecond
+	set.MinOpenInterval = 10 * time.Millisecond
+	set.Start(ctx)
+	eventually(t, "the watch", set.Live)
+	<-tr.C()
+	first := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: firstConfigMap}}
+	if err := c.Create(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, tr.C(), "an event that gives the watch its resource version")
+	gen := set.Gen()
+	b.mu.Lock()
+	b.down = true
+	b.streams[0].Stop()
+	b.mu.Unlock()
+	eventually(t, "the refused watch to be down", func() bool { return !set.Live() })
+	time.Sleep(100 * time.Millisecond)
+	b.restore()
 	eventually(t, "the watch to be live again", set.Live)
 	if set.Gen() == gen {
 		t.Fatal("a watch that was down kept its run")
@@ -508,3 +578,50 @@ func TestRefusedOpenBacksOff(t *testing.T) {
 func noKind() error {
 	return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "galactic.datumapis.com", Kind: "MASQUEEndpoint"}}
 }
+
+// TestRefusedOpenIsLoggedOncePerRun refuses a watch repeatedly, as a
+// missing grant does: the first refusal is logged with its error and the
+// retries are not; once the watch opens, a later refusal is logged again.
+func TestRefusedOpenIsLoggedOncePerRun(t *testing.T) {
+	var mu sync.Mutex
+	var buf strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedWriter{mu: &mu, w: &buf}, nil)))
+	defer slog.SetDefault(previous)
+	count := func() int { mu.Lock(); defer mu.Unlock(); return strings.Count(buf.String(), "a watch was refused") }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := &breakable{down: true}
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(testScheme(t)).Build(), b.funcs())
+	set := NewSet(c, func() {}, &Watch{List: &corev1.ConfigMapList{}})
+	set.Retry = 5 * time.Millisecond
+	set.Start(ctx)
+	time.Sleep(200 * time.Millisecond)
+	if n := count(); n != 1 {
+		t.Fatalf("logged %d refusals over many retries, want 1", n)
+	}
+	mu.Lock()
+	if !strings.Contains(buf.String(), "watch refused") {
+		t.Fatalf("the log does not say why: %s", buf.String())
+	}
+	mu.Unlock()
+	b.restore()
+	eventually(t, "the watch", set.Live)
+	b.fail()
+	eventually(t, "the watch to be down", func() bool { return !set.Live() })
+	eventually(t, "the second run of refusals to be logged", func() bool { return count() == 2 })
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *strings.Builder
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+const firstConfigMap = "first"

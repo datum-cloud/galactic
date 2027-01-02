@@ -6,19 +6,29 @@ package authority
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -141,16 +151,185 @@ func TestLedgerAllocates(t *testing.T) {
 	}
 }
 
+// fillLedger appends n entries to the ledger of ref in testCell in one write,
+// as n allocations would.
+func fillLedger(t *testing.T, l Ledgers, ref VPCRef, n int) {
+	t.Helper()
+	lg, cm, err := l.Read(t.Context(), ref.UID, testCell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range n {
+		lg.Entries = append(lg.Entries, lg.next(fmt.Sprint("seeded-", i), time.Now()))
+	}
+	if err := encodeLedger(cm, lg); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Client.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// refusals returns ledgerRefusalsTotal for cell and reason.
+func refusals(cell, reason string) float64 {
+	return testutil.ToFloat64(ledgerRefusalsTotal.WithLabelValues(cell, reason))
+}
+
+// TestLedgerFull: the last entry is allocated, and the next connector is
+// refused and counted as full. The ledger is filled in one write rather
+// than MaxEntries allocations, each of which rereads and rewrites it.
 func TestLedgerFull(t *testing.T) {
 	l, ref := fakeLedgers(t)
 	ctx := context.Background()
-	for i := range MaxEntries {
+	fillLedger(t, l, ref, MaxEntries-2)
+	for i := range 2 {
 		if _, err := l.Allocate(ctx, ref.UID, testCell, strconv.Itoa(i)); err != nil {
-			t.Fatalf("allocation %d: %v", i, err)
+			t.Fatalf("allocation %d: %v", MaxEntries-2+i, err)
 		}
 	}
-	if _, err := l.Allocate(ctx, ref.UID, testCell, "one-more"); err == nil {
-		t.Fatal("allocating past MaxEntries succeeded")
+	last, err := l.Allocate(ctx, ref.UID, testCell, "1")
+	if err != nil {
+		t.Fatalf("the last entry's connector is refused once the ledger is full: %v", err)
+	}
+	if want := netip.MustParsePrefix(fmt.Sprintf("fd20:a1b:2c3d:10:1:%x::/96", MaxEntries)); last.Prefix != want {
+		t.Fatalf("the last entry holds %s, want %s", last.Prefix, want)
+	}
+	before := refusals(testCell, refusalFull)
+	_, err = l.Allocate(ctx, ref.UID, testCell, "one-more")
+	if err == nil || !allocationRefused(err) {
+		t.Fatalf("allocating past MaxEntries = %v, want a refusal", err)
+	}
+	if got := refusals(testCell, refusalFull) - before; got != 1 {
+		t.Fatalf("a full ledger counted %v full refusals, want 1", got)
+	}
+}
+
+// TestLedgerWorstCaseFits: MaxEntries entries of the longest form an entry
+// takes still encode within maxLedgerBytes, so a full ledger is refused as
+// full and never as too large. Each /80 spells every group in four digits,
+// every entry is retired, connectors are UUIDs as both kinds of connector
+// are, and the VPC's namespace, name and cell are as long as Kubernetes
+// allows.
+func TestLedgerWorstCaseFits(t *testing.T) {
+	l := &Ledger{
+		VPC: VPCRef{Namespace: strings.Repeat("n", validation.DNS1123LabelMaxLength),
+			Name: strings.Repeat("v", validation.DNS1123SubdomainMaxLength), UID: uuid.NewString()},
+		Cell:       strings.Repeat("c", validation.DNS1123LabelMaxLength),
+		Connectors: netip.MustParsePrefix("fdff:ffff:ffff:ffff:fffe::/80"),
+		Pools:      netip.MustParsePrefix("fdff:ffff:ffff:ffff:ffff::/80"),
+	}
+	created := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	for range MaxEntries {
+		e := l.next(KeyGrantID(strings.Repeat("a", 64), l.VPC.UID, l.Cell, "endpoint"), created)
+		e.Retired = true
+		l.Entries = append(l.Entries, e)
+	}
+	b, err := json.Marshal(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > maxLedgerBytes {
+		t.Fatalf("%d worst-case entries encode to %d bytes, over the %d limit", MaxEntries, len(b), maxLedgerBytes)
+	}
+	t.Logf("%d worst-case entries encode to %d of %d bytes", MaxEntries, len(b), maxLedgerBytes)
+	if err := encodeLedger(&corev1.ConfigMap{}, l); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLedgerRefusalReasons: each refusal Allocate returns is counted under
+// its reason and the allocation's cell, and a passing error is not counted.
+func TestLedgerRefusalReasons(t *testing.T) {
+	ctx := context.Background()
+	t.Run("missing", func(t *testing.T) {
+		l, ref := fakeLedgers(t)
+		before := refusals("cell-9", refusalMissing)
+		if _, err := l.Allocate(ctx, ref.UID, "cell-9", "a"); !errors.Is(err, ErrLedgerMissing) {
+			t.Fatalf("allocating without a ledger = %v, want %v", err, ErrLedgerMissing)
+		}
+		if got := refusals("cell-9", refusalMissing) - before; got != 1 {
+			t.Fatalf("counted %v missing refusals, want 1", got)
+		}
+	})
+	t.Run("retired", func(t *testing.T) {
+		l, ref := fakeLedgers(t)
+		if _, err := l.Allocate(ctx, ref.UID, testCell, "a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Retire(ctx, ref.UID, testCell, "a"); err != nil {
+			t.Fatal(err)
+		}
+		before := refusals(testCell, refusalRetired)
+		if _, err := l.Allocate(ctx, ref.UID, testCell, "a"); err == nil {
+			t.Fatal("allocating a retired connector succeeded")
+		}
+		if got := refusals(testCell, refusalRetired) - before; got != 1 {
+			t.Fatalf("counted %v retired refusals, want 1", got)
+		}
+	})
+	t.Run("malformed", func(t *testing.T) {
+		l, ref := fakeLedgers(t)
+		_, cm, err := l.Read(ctx, ref.UID, testCell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm.Data[ledgerKey] = "{"
+		if err := l.Client.Update(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
+		before := refusals(testCell, refusalMalformed)
+		if _, err := l.Allocate(ctx, ref.UID, testCell, "a"); !allocationRefused(err) {
+			t.Fatalf("allocating from an undecodable ledger = %v, want a refusal", err)
+		}
+		if got := refusals(testCell, refusalMalformed) - before; got != 1 {
+			t.Fatalf("counted %v malformed refusals, want 1", got)
+		}
+	})
+	t.Run("forbidden and passing errors", func(t *testing.T) {
+		vpc := testVPC()
+		var fail error
+		c := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(vpc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+					opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.ConfigMap); ok && fail != nil {
+						return fail
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+		l := Ledgers{Client: c, Namespace: testNS, Now: time.Now}
+		ref := VPCRef{Namespace: tenantNS, Name: vpcName, UID: string(vpc.UID)}
+		if err := l.Init(ctx, ref, testCell, testConnectors, testPools); err != nil {
+			t.Fatal(err)
+		}
+		fail = apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "l", errors.New("no role"))
+		before := refusals(testCell, refusalForbidden)
+		if _, err := l.Allocate(ctx, ref.UID, testCell, "a"); err == nil {
+			t.Fatal("a forbidden ledger read allocated")
+		}
+		if got := refusals(testCell, refusalForbidden) - before; got != 1 {
+			t.Fatalf("counted %v forbidden refusals, want 1", got)
+		}
+		fail = apierrors.NewServiceUnavailable("down")
+		if _, err := l.Allocate(ctx, ref.UID, testCell, "a"); err == nil || refusalReason(err) != "" {
+			t.Fatalf("a passing error = %v with reason %q, want an error with none", err, refusalReason(err))
+		}
+	})
+}
+
+// TestFullest: the fill gauge follows the fullest ledger of the cell alone.
+func TestFullest(t *testing.T) {
+	ledgers := []Ledger{
+		{Cell: testCell, Entries: make([]Entry, 10)},
+		{Cell: testCell, Entries: make([]Entry, MaxEntries/2)},
+		{Cell: cell2, Entries: make([]Entry, MaxEntries)},
+	}
+	if got := fullest(ledgers, testCell); got != 0.5 {
+		t.Fatalf("fullest = %v, want 0.5", got)
+	}
+	if got := fullest(ledgers, "cell-9"); got != 0 {
+		t.Fatalf("fullest of a cell without ledgers = %v, want 0", got)
 	}
 }
 
@@ -209,5 +388,78 @@ func TestRecordRoutesBounded(t *testing.T) {
 	r.Routes = r.Routes[:MaxRoutes]
 	if err := r.validate(); err != nil {
 		t.Fatalf("a record with %d routes: %v", MaxRoutes, err)
+	}
+}
+
+// TestLedgerShow: Show reports each entry with its grant record and the
+// present keys that map to it, and the key sync exports the cell's fill.
+func TestLedgerShow(t *testing.T) {
+	e := newKeyEnv(t)
+	ctx := t.Context()
+	key := publicHex(seededKey(40))
+	enabled := authorizedKey("enabled", "eeeeeeee-0000-4000-8000-000000000040", key)
+	e.create(enabled)
+	disabledKey := publicHex(seededKey(41))
+	disabled := authorizedKey("disabled", "eeeeeeee-0000-4000-8000-000000000041", disabledKey)
+	e.create(disabled)
+	e.sync()
+	e.update(disabled, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+	// A key of another VPC maps to nothing here.
+	other := authorizedKey("other-vpc", "eeeeeeee-0000-4000-8000-000000000042", key)
+	other.Spec.VPCRef.Name = "other"
+	e.create(other)
+	e.sync()
+	g := Grants{Client: e.c, Namespace: testNS, Cell: testCell, Now: time.Now}
+	ref := VPCRef{Namespace: tenantNS, Name: vpcName}
+	retired, err := g.Create(ctx, CreateRequest{VPC: ref, Lifetime: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Retire(ctx, retired.Connector); err != nil {
+		t.Fatal(err)
+	}
+	// An orphan: an entry with neither a record nor a key.
+	if _, err := e.ctl.ledgers().Allocate(ctx, e.vpcUID, testCell, "orphan"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.ctl.ledgers().Show(ctx, ref, testCell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Name != LedgerName(e.vpcUID, testCell) || r.Limit != MaxEntries || r.VPC.UID != e.vpcUID ||
+		r.Connectors != testConnectors || r.Pools != testPools {
+		t.Fatalf("report header %+v", r)
+	}
+	got := map[string]EntryReport{}
+	for _, entry := range r.Entries {
+		got[entry.Connector] = entry
+	}
+	want := map[string]EntryReport{
+		KeyGrantID(key, e.vpcUID, testCell, e.endpoint.Name): {Record: true,
+			Keys: []KeyReport{{Name: "enabled", Enabled: true}}},
+		KeyGrantID(disabledKey, e.vpcUID, testCell, e.endpoint.Name): {
+			Keys: []KeyReport{{Name: "disabled"}}},
+		retired.Connector: {Record: true, Retired: true},
+		"orphan":          {},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("report holds %d entries, want %d: %+v", len(got), len(want), r.Entries)
+	}
+	for connector, w := range want {
+		entry, ok := got[connector]
+		if !ok || entry.Record != w.Record || entry.Retired != w.Retired ||
+			fmt.Sprint(entry.Keys) != fmt.Sprint(w.Keys) || !entry.Prefix.IsValid() || !entry.Pool.IsValid() ||
+			entry.Created.IsZero() {
+			t.Errorf("entry %s = %+v, want record %t, retired %t, keys %v", connector, entry, w.Record, w.Retired,
+				w.Keys)
+		}
+	}
+	e.sync()
+	if got, want := testutil.ToFloat64(ledgerFillRatio.WithLabelValues(testCell)),
+		float64(len(want))/MaxEntries; got != want {
+		t.Fatalf("fill ratio = %v, want %v", got, want)
+	}
+	if _, err := e.ctl.ledgers().Show(ctx, VPCRef{Namespace: tenantNS, Name: vpcName + "-gone"}, testCell); err == nil {
+		t.Fatal("Show of an absent VPC succeeded")
 	}
 }

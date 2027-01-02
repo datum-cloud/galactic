@@ -175,6 +175,24 @@ spec:
               {{ $labels.peer }} for 15 minutes, despite the agent's resets. Receiving routers cannot install these
               routes, so other sites lose their routes to this node's locators and NAT shards. The agent's
               MappedNextHopReset events on the pod show each reset.
+        # The agent hard-resets an unbound session at most once per 10
+        # minutes, so 15 minutes means at least one reset did not bind it, or
+        # the agent runs with --detect-only.
+        - alert: FabricBGPUnboundSession
+          expr: fabric_router_bgp_unbound_session{job="fabric-config-agent"} == 1
+          for: 15m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.node }}'s session to {{ $labels.peer }} is bound to no interface"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpunboundsession"
+            description: >-
+              fabric-router on {{ $labels.node }} has held its session to the directly connected peer
+              {{ $labels.peer }} bound to no interface (FRR's non shared network) for 15 minutes, despite the
+              agent's resets. The session accepts no routes from the peer, so this node loses every route it
+              learns there. The agent's UnboundSessionReset events on the pod show each reset.
         # A BGP route that loses to an installed connected or static route is
         # not counted, so this fires only for prefixes nothing routes.
         - alert: FabricBGPRoutesNotInstalled
@@ -946,6 +964,64 @@ spec:
               galactic-nat on {{ $labels.node }} has not renewed its {{ $labels.slot }} slot lease for two minutes,
               so the 120-second lease has lapsed or is about to. The dispatcher skips a lapsed slot, so the shard's
               uplinks pass tenant traffic untranslated.
+        # Dedicated egress. A workload with a rule whose selected address is in
+        # none of the rule's entries leaves from the shared address by design,
+        # so the shard-wide fallback count rises in normal use. Only a rate
+        # that holds for half an hour points at a tenant that lost its
+        # dedicated address.
+        - alert: GalacticNatDedicatedFallbackShared
+          expr: |
+            sum by (node) (rate(galactic_nat_exit_events_total{job="galactic-nat", event="fallback_shared"}[10m])) > 0
+          for: 30m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Tenants with a dedicated egress rule leave from the shared address on {{ $labels.node }}"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatdedicatedfallbackshared"
+            description: >-
+              The egress shard on {{ $labels.node }} has counted packets of new flows leaving from the shared
+              address because their selected address is in no entry of their rule, at {{ $value | humanize }}
+              packets/s for 30 minutes. The count covers the whole shard, not one rule, and leaves out workloads
+              with no rule and rules not in effect.
+        # A rule at its budget refuses only its own new dedicated sessions.
+        # The ratio is per rule slot; a slot with no budget has no series to
+        # divide by.
+        - alert: GalacticNatExitRuleNearBudget
+          expr: |
+            (
+              galactic_nat_exit_rule_sessions{job="galactic-nat"}
+                /
+              (galactic_nat_exit_rule_session_budget{job="galactic-nat"} > 0)
+            ) >= 0.8
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "A dedicated egress rule on {{ $labels.node }} holds {{ $value | humanizePercentage }} of its session budget"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatexitrulenearbudget"
+            description: >-
+              The dedicated egress rule in slot {{ $labels.rule }} on {{ $labels.node }} has held at least 80% of
+              its session budget for 15 minutes. At the budget it refuses its own new dedicated sessions.
+              The slot is the datapath's, not the rule name.
+        - alert: GalacticNatExitRuleRefusing
+          expr: |
+            sum by (node, rule) (rate(galactic_nat_exit_rule_refused_total{job="galactic-nat", reason="budget"}[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "A dedicated egress rule on {{ $labels.node }} refuses new sessions at its budget"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatexitrulerefusing"
+            description: >-
+              The dedicated egress rule in slot {{ $labels.rule }} on {{ $labels.node }} has refused new sessions
+              at its budget for 10 minutes. Those flows get no dedicated
+              session. The slot is the datapath's, not the rule name.
         - alert: GalacticNatMetricsDown
           expr: up{job="galactic-nat"} == 0
           for: 5m
@@ -1280,8 +1356,8 @@ spec:
             runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapicleanupbacklog"
             description: >-
               More than 50 FabricQuery objects in this cell have been past their expiration plus retention and
-              cleanup grace for an hour. Neither Karmada nor the fabric-api-janitor CronJob is deleting them;
-              check the CronJob's recent jobs and the federation's deletion propagation.
+              cleanup grace for an hour. Neither Karmada nor the fabric-api gateway's garbage collector is deleting them;
+              check the gateway's logs for delete errors and the federation's deletion propagation.
         # Certificates last 24h and renew 8h before expiry, so less than 4h
         # left means renewal has been failing for over 4h.
         - alert: FabricAPICertificateRenewalFailing
@@ -1497,6 +1573,22 @@ spec:
               Another writer has taken {{ $value }} VPC scopes from galactic-edge on {{ $labels.node }}, which no
               longer programs or releases attachments in them. Its scope-ownership health check fails, so the
               kubelet restarts it; this alert means the restart has not resolved it.
+        # Galactic Worker owns a VPC scope this process runs without
+        # --worker-socket to serve: the pod reports NotReady, not restarts.
+        - alert: GalacticEdgeWorkerOwnedScopes
+          expr: galactic_edge_foundation_scopes_worker_owned{job="galactic-edge"} > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-edge on {{ $labels.node }} runs without --worker-socket beside {{ $value }} Worker-owned scopes"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgeworkerownedscopes"
+            description: >-
+              Galactic Worker owns {{ $value }} VPC scopes on {{ $labels.node }}, but galactic-edge runs without
+              --worker-socket, so attachments in them stay unprogrammed. The pod reports NotReady and is not
+              restarted; compose config/galactic-edge/worker on that node.
         # Releases and gate sweeps that keep failing leave host state behind.
         - alert: GalacticEdgeCleanupFailing
           expr: increase(galactic_edge_foundation_cleanup_failures_total{job="galactic-edge"}[15m]) > 2
@@ -1559,10 +1651,12 @@ spec:
         # device error or a failed setup after being accepted. A
         # release_pending refusal, a connector reconnecting before its
         # previous authorization is released, counts as neither a failure nor
-        # a request, so a reconnect loop cannot fire or mask the alert. Nor
-        # does an incompatible refusal, a client on an unsupported contract
-        # version, so a burst of old clients cannot dilute the failure share
-        # or count toward the 10-request floor.
+        # a request, so a reconnect loop cannot fire or mask the alert. The
+        # same goes for token_in_use, a workload back before its earlier
+        # session has ended, for limited, such as a workload of a project at
+        # its limit that keeps asking, and for incompatible, a client on an
+        # unsupported contract version: a burst of any of them cannot dilute
+        # the failure share or count toward the 10-request floor.
         - alert: GalacticMasqueRequestsFailing
           expr: >-
             (
@@ -1572,10 +1666,10 @@ spec:
                 increase(galactic_connectip_tunnel_ends_total{job="masque-provider",cause=~"backend_error|setup_failed"}[30m])
               )
               /
-              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|release_pending"}[30m]))
+              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|limited|release_pending|token_in_use"}[30m]))
             ) > 0.25
             and
-            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|release_pending"}[30m])) >= 10
+            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|limited|release_pending|token_in_use"}[30m])) >= 10
           for: 15m
           labels:
             severity: warning
@@ -1589,6 +1683,81 @@ spec:
               minutes failed on the provider's side: refused as unavailable or backend_unavailable, or ended by a
               backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
               them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
+        # The pod refused clients because all of it was at a cap: every place
+        # taken, or every slot for admissions or path probes. A flood of
+        # requests can do that with few tunnels open. A burst of reconnects
+        # after a rollout ends well within the wait.
+        - alert: GalacticMasqueTurnsClientsAway
+          expr: sum without (instance, reason) (increase(galactic_connectip_cap_refusals_total{job="masque-provider"}[5m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} turns clients away"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueturnsclientsaway"
+            description: >-
+              {{ $labels.pod }} has refused requests in every 5-minute window for 15 minutes because the whole pod is
+              at a cap: its sessions, its admissions or its path probes. The reason label of
+              galactic_connectip_cap_refusals_total tells which.
+        # reason tenant_full is one project at its own limit, which that
+        # project's owner can act on and an operator need not.
+        - alert: GalacticMasqueWorkloadsFull
+          expr: >-
+            sum without (instance, reason) (increase(galactic_masque_workload_identity_sessions_refused_total{job="masque-provider",reason="full"}[5m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} turns workloads away"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueworkloadsfull"
+            description: >-
+              {{ $labels.pod }} has refused workloads with a valid token in every 5-minute window for 15 minutes
+              because it already admits as many as --max-workload-sessions allows, over all projects.
+        # A pod has 64 places, and a client that reconnects takes a new one
+        # before its old request ends. With more than 48 taken, at most 15 are
+        # left for that and for requests still being admitted.
+        - alert: GalacticMasqueNearlyFull
+          expr: sum without (instance, transport) (galactic_connectip_tunnels{job="masque-provider"}) > 48
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} has few places left"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquenearlyfull"
+            description: >-
+              {{ $labels.pod }} has carried more than 48 requests, now {{ $value | humanize }}, for 15 minutes, of
+              the 64 it has places for. When it is full, a client that changes networks is refused until its old
+              connection ends, and so is every new one.
+        # A rollout stops one pod at a time, and its clients move to the
+        # others. The hour is far longer than a rollout, which has a pod fewer
+        # itself. A single pod has no others. A pod that has carried nothing yet
+        # has no tunnel series, so pods are counted by the Lease each one holds,
+        # which every pod reports.
+        - alert: GalacticMasqueUpdateWontFit
+          expr: >-
+            sum by (cluster) (
+              galactic_connectip_tunnels{job="masque-provider"}
+              and on (cluster, pod) galactic_masque_lease_held{job="masque-provider"} == 1
+            )
+            > 48 * (count by (cluster) (galactic_masque_lease_held{job="masque-provider"} == 1) - 1)
+            and count by (cluster) (galactic_masque_lease_held{job="masque-provider"} == 1) > 1
+          for: 1h
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Without one MASQUE provider pod, the others would have few places left"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueupdatewontfit"
+            description: >-
+              The MASQUE provider pods carry {{ $value | humanize }} requests together. A rollout stops one pod at a time, and the
+              others would then have fewer than 16 of their 64 places free on average. Add a pod before the next one.
         # Route claims that core refuses or does not accept in time leave the
         # connector without its /96. A refusal is for good (a prefix
         # conflict), so a connector retrying it keeps counting.
@@ -1682,6 +1851,51 @@ spec:
             description: >-
               Prometheus cannot scrape masque-provider on {{ $labels.pod }}, so the other MASQUE alerts cannot fire
               for it.
+    # The MASQUE grant authority (job masque-authority, port 9188): its
+    # allocation ledgers, one per VPC and cell. The rules aggregate by cell,
+    # the only identity the series carry; the key's status and the
+    # authority's ledger show command name the VPC. A full ledger refuses
+    # new keys and credential connectors of that VPC, while every allocation
+    # it already holds keeps working. The runbooks are in
+    # docs/edge/troubleshooting.md in this repository.
+    - name: masque-authority
+      rules:
+        # A key sync retries a refused allocation every 2 s, so a full
+        # ledger counts refusals until its keys are removed or the ledger is
+        # recreated. too_large is the byte limit, which a ledger reaches
+        # before its entry limit only if its entries are longer than any
+        # the authority writes.
+        - alert: GalacticMasqueLedgerFull
+          expr: >-
+            sum by (cell) (increase(galactic_masque_authority_ledger_refusals_total{job="masque-authority",reason=~"full|too_large"}[5m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "A MASQUE allocation ledger in cell {{ $labels.cell }} is full"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueledgerfull"
+            description: >-
+              The MASQUE grant authority in cell {{ $labels.cell }} has refused new connector allocations for 15
+              minutes because a VPC's allocation ledger is full. Keys of that VPC that need a new /96 report
+              Ready False with reason AllocationFailed; allocations the ledger already holds keep working. The
+              limit counts retired entries, and only recreating the ledger on fresh /80s frees space.
+        - alert: GalacticMasqueLedgerNearlyFull
+          expr: >-
+            max by (cell) (galactic_masque_authority_ledger_fill_ratio{job="masque-authority"}) >= 0.9
+          for: 1h
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "A MASQUE allocation ledger in cell {{ $labels.cell }} is {{ $value | humanizePercentage }} full"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueledgernearlyfull"
+            description: >-
+              The fullest MASQUE allocation ledger in cell {{ $labels.cell }} holds {{ $value | humanizePercentage }}
+              of its entry limit, retired entries included. When it is full, new keys and connectors of that VPC
+              are refused with AllocationFailed. No entry is ever freed, so plan the recovery before then.
     # Running instances whose VPC attachment their pod or the data plane does
     # not hold. galactic-controller --role=cell follows every Running pod of a
     # compute Instance to its VPCAttachments and checks that the pod's Multus

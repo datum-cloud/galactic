@@ -154,11 +154,10 @@ func KeyGrantID(publicKey, vpcUID, cell, endpoint string) string {
 // only for its owner while the owner is present, enabled and valid; another
 // resource for the same key, endpoint and VPC then takes it over under a new
 // revision. It
-// checks that the named VPC exists and that the key's assigned ranges lie
-// inside the VPC's networks. It logs a key with a route that neither lies
-// inside the VPC's networks nor is the /128 of one of ResolverAddresses, and
-// still authorizes it. Nothing ties the VPC to the resource's writer. Client
-// must read without a cache.
+// checks that the named VPC exists, that each of the key's routes lies
+// inside the VPC's networks or is the /128 of one of ResolverAddresses, and
+// that its assigned ranges lie inside the VPC's networks; nothing ties the
+// VPC to the resource's writer. Client must read without a cache.
 type AuthorizedKeyController struct {
 	Client    client.Client
 	Namespace string
@@ -175,6 +174,12 @@ type AuthorizedKeyController struct {
 	ResolverAddresses []netip.Addr
 	Now               func() time.Time
 	Log               *slog.Logger
+	// waitOnDeletingPolicies makes policy refuse to reuse or update a
+	// TrafficPolicy it must hold rules in that is being deleted, with
+	// errPolicyDeleting, so nothing names a policy about to go. Only the
+	// workload identity controller sets it; a key's policies keep their
+	// behavior.
+	waitOnDeletingPolicies bool
 	// Retry is the wait before a failed sync is retried. Zero means
 	// wake.DefaultBackoff.
 	Retry wake.Backoff
@@ -185,9 +190,13 @@ type AuthorizedKeyController struct {
 	// waiting is set by a sync that left a key waiting on an object no watch
 	// reports, which Run retries after a backoff.
 	waiting bool
-	// outside holds, by key UID, the route error last logged for each key,
-	// so a key is logged when its routes change rather than on every sync.
-	outside map[string]string
+	// overlapped is set by a sync that refused a key ranges a workload
+	// identity pool holds. No watch reports the pools, so Run syncs again
+	// every poolResync until it is cleared.
+	overlapped bool
+	// poolResync is that wait; zero means DefaultWorkloadIdentityResync. An
+	// overlap can last until an operator acts, so it is far longer than Retry.
+	poolResync time.Duration
 
 	// Run's state. static watches what lives in the authority's namespace;
 	// tenants watches the VPCs and TrafficPolicies of each namespace a key
@@ -228,6 +237,8 @@ type keyOutcome struct {
 	reason, detail string
 	prefix         netip.Prefix
 	err            error
+	// pool is set when a workload identity pool holds the key's ranges.
+	pool bool
 	// failed is set for a failure the sync retries but reports: only the
 	// Ready condition changes, and the rest of the status still describes
 	// the generation last authorized or refused.
@@ -305,12 +316,18 @@ var errWatchDown = errors.New("a watch of the authorized key controller is not e
 // keys name reports a change. It syncs again after a sync that failed has
 // waited out its backoff, and, while any watch is down, after every backoff,
 // since a down watch reports nothing: each sync reads everything, so a change
-// made while the watch was down is found by the next one. It does not poll
-// otherwise. Client must be able to watch.
+// made while the watch was down is found by the next one. While a workload
+// identity pool holds the ranges of a key, it syncs every
+// DefaultWorkloadIdentityResync. It does not poll otherwise. Client must be
+// able to watch.
 func (c *AuthorizedKeyController) Run(ctx context.Context) {
 	watcher, ok := c.Client.(client.WithWatch)
 	if !ok {
 		panic("authority: AuthorizedKeyController.Client cannot watch")
+	}
+	poolResync := c.poolResync
+	if poolResync <= 0 {
+		poolResync = DefaultWorkloadIdentityResync
 	}
 	c.tenantsMu.Lock()
 	c.runCtx, c.wakeup, c.tenants = ctx, wake.NewTrigger(), map[string]*tenantWatch{}
@@ -324,8 +341,17 @@ func (c *AuthorizedKeyController) Run(ctx context.Context) {
 		&wake.Watch{List: &galacticv1alpha1.MASQUEEndpointList{}, Options: []client.ListOption{in}, IgnoreStatus: true},
 		&wake.Watch{List: &corev1.ConfigMapList{}, Options: []client.ListOption{in, client.HasLabels{endpoints.FenceLabel}}},
 	)
+	c.static.Changed = c.wakeup.Fire
 	c.static.Start(ctx)
-	(&wake.Loop{Trigger: c.wakeup, Backoff: c.Retry, Pass: func(ctx context.Context) error {
+	var last time.Time
+	deadline := func() time.Time {
+		if !c.overlapped {
+			return time.Time{}
+		}
+		return last.Add(poolResync)
+	}
+	(&wake.Loop{Trigger: c.wakeup, Backoff: c.Retry, Deadline: deadline, Pass: func(ctx context.Context) error {
+		last = time.Now()
 		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 		defer cancel()
 		// A kind whose CRD was missing at start is watched once it exists.
@@ -415,9 +441,33 @@ func (c *AuthorizedKeyController) watchTenants(watcher client.WithWatch) {
 			&wake.Watch{List: &cloudv1alpha1.VPCList{}, Options: []client.ListOption{in}},
 			&wake.Watch{List: &galacticv1alpha1.TrafficPolicyList{}, Options: []client.ListOption{in}, IgnoreStatus: true},
 		)
+		set.Changed = c.wakeup.Fire
 		set.Start(ctx)
 		c.tenants[ns] = &tenantWatch{set: set, cancel: cancel}
 	}
+}
+
+// splitRecords decodes the grant record Secrets and returns this cell's
+// records and their Secrets, both by Secret name, and the records of other
+// cells. Another cell's authority sharing the namespace owns those, but their
+// assigned ranges are still taken. Secrets that do not decode, or name no
+// public key, are skipped.
+func (c *AuthorizedKeyController) splitRecords(secrets []corev1.Secret) (
+	records map[string]*Record, stored map[string]*corev1.Secret, foreign []*Record,
+) {
+	records, stored = map[string]*Record{}, map[string]*corev1.Secret{}
+	for i := range secrets {
+		r, err := decodeRecord(&secrets[i])
+		if err != nil || r.PublicKey == "" {
+			continue
+		}
+		if r.Cell != c.Cell {
+			foreign = append(foreign, r)
+			continue
+		}
+		records[secrets[i].Name], stored[secrets[i].Name] = r, &secrets[i]
+	}
+	return records, stored, foreign
 }
 
 // syncTimeout bounds one sync.
@@ -439,32 +489,21 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		client.MatchingLabels{LabelGrant: yes}); err != nil {
 		return fmt.Errorf("list grant records: %w", err)
 	}
-	records := map[string]*Record{}
-	stored := map[string]*corev1.Secret{}
 	held := &heldRanges{live: map[string]bool{}}
-	for i := range secrets.Items {
-		r, err := decodeRecord(&secrets.Items[i])
-		if err != nil || r.PublicKey == "" {
-			continue
-		}
-		if r.Cell != c.Cell {
-			// Another cell's authority sharing the namespace owns the
-			// record; its assigned ranges are still taken.
-			held.foreign = append(held.foreign, r)
-			continue
-		}
-		records[secrets.Items[i].Name], stored[secrets.Items[i].Name] = r, &secrets.Items[i]
-	}
+	records, stored, foreign := c.splitRecords(secrets.Items)
+	held.foreign = foreign
 	for i := range keys.Items {
 		if keys.Items[i].Spec.Enabled && keys.Items[i].DeletionTimestamp.IsZero() {
 			held.live[string(keys.Items[i].UID)] = true
 		}
 	}
-	// A key that is gone or disabled is logged again if it comes back.
-	maps.DeleteFunc(c.outside, func(uid, _ string) bool { return !held.live[uid] })
 	// A failed read stops assigned keys from being authorized anew, not the
 	// rest of the sync: records nothing needs are still deleted.
 	held.ledgers, held.unread, held.err = c.vpcLedgers(ctx)
+	if held.err == nil {
+		ledgerFillRatio.WithLabelValues(c.Cell).Set(fullest(held.ledgers, c.Cell))
+		held.pools, held.err = workloadPools(ctx, c.Client)
+	}
 	// A record's owner is reconciled before any other resource naming the
 	// same key, endpoint and VPC, so the others see whether the owner kept it: a
 	// record is kept for a rival only while its owner is present, enabled
@@ -486,13 +525,14 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	failing := map[types.UID]time.Time{}
 	defer func() { c.failing = failing }()
 	var errs []error
-	pending := false
+	pending, overlapped := false, false
 	for i := range keys.Items {
 		key := &keys.Items[i]
 		out := c.reconcile(ctx, key, records, stored, keep, held)
 		// A key refused for its ledger waits on an object no watch reports,
 		// so the sync is retried after a backoff. Its VPC is watched.
 		pending = pending || out.reason == ReasonAllocationFailed && !out.ready
+		overlapped = overlapped || out.pool
 		for _, name := range out.keep {
 			keep[name] = true
 		}
@@ -518,7 +558,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		c.log().Info("authorized key grant removed", "record", name, "publicKey", records[name].PublicKey,
 			"vpc", records[name].VPC.Selector())
 	}
-	c.waiting = pending
+	c.waiting, c.overlapped = pending, overlapped
 	c.complete = ctx.Err() == nil && !c.incomplete
 	return errors.Join(errs...)
 }
@@ -591,10 +631,9 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		return refused(ReasonVPCNotFound, "the VPC is being deleted")
 	}
 	c.seen[key.Spec.VPCRef.Namespace] = true
-	c.noteOutsideRoutes(key, routesInNetworks(routes, vpc.Spec.Networks, c.ResolverAddresses))
-	assigned, err := parseAssignment(key, vpc.Spec.Networks)
+	assigned, err := c.inVPC(key, routes, vpc.Spec.Networks)
 	if err != nil {
-		return refused(ReasonInvalidSpec, "invalid assigned ranges: "+err.Error())
+		return refused(ReasonInvalidSpec, err.Error())
 	}
 	id := KeyGrantID(key.Spec.PublicKey, string(vpc.UID), c.Cell, endpoint.Name)
 	name := RecordName(id)
@@ -638,7 +677,7 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 			r.Revision, r.EndpointRevision = existing.Revision+1, current
 		}
 	}
-	prefix, refusal := c.ranges(ctx, key, r, existing, name, records, held)
+	out, refusal := c.ranges(ctx, key, r, existing, name, records, held)
 	if refusal != nil {
 		return *refusal
 	}
@@ -658,8 +697,8 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		return transient(err)
 	}
 	records[name] = r
-	return keyOutcome{keep: []string{name}, report: true, ready: true, reason: ReasonAuthorized,
-		detail: "the key may authenticate to " + r.EndpointHostname, prefix: prefix}
+	out.keep = []string{name}
+	return out
 }
 
 // grantEndpoint resolves the endpoint ref names and returns it with its
@@ -689,9 +728,16 @@ func endpointUnavailable(key *galacticv1alpha1.MASQUEAuthorizedKey, existing *Re
 // ranges settles the /96 of r: its assigned one, checked against what else
 // holds ranges in the VPC, or else its ledger entry's. It moves r to a new
 // revision when the ranges differ from existing's, so nothing issued for
-// the earlier ones carries over. A non-nil outcome refuses the key.
+// the earlier ones carries over. A non-nil refusal refuses the key. Otherwise
+// out is what to report once r is written: that the key is authorized, or, when
+// existing is its own record with these assigned ranges, what overlaps them.
 func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
-	r, existing *Record, name string, records map[string]*Record, held *heldRanges) (netip.Prefix, *keyOutcome) {
+	r, existing *Record, name string, records map[string]*Record, held *heldRanges) (out keyOutcome,
+	refusal *keyOutcome) {
+	authorized := func(prefix netip.Prefix) keyOutcome {
+		return keyOutcome{report: true, ready: true, reason: ReasonAuthorized,
+			detail: "the key may authenticate to " + r.EndpointHostname, prefix: prefix}
+	}
 	transient := func(err error) *keyOutcome { return &keyOutcome{keep: owned(key, records), err: err} }
 	moved := existing != nil && !sameAssignment(existing.Assigned, r.Assigned) && r.Revision == existing.Revision
 	if r.Assigned == nil {
@@ -699,34 +745,49 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 		switch {
 		case errors.Is(err, ErrLedgerMissing):
 			out := refused(ReasonAllocationFailed, msgLedgerMissing)
-			return netip.Prefix{}, &out
+			return keyOutcome{}, &out
 		case err != nil && ledgerFailure(err) == "":
-			return netip.Prefix{}, transient(err)
+			return keyOutcome{}, transient(err)
 		case err != nil:
 			out := transient(err)
 			out.report, out.failed, out.reason, out.detail = true, true, ReasonAllocationFailed, ledgerFailure(err)
-			return netip.Prefix{}, out
+			return keyOutcome{}, out
 		}
 		if moved {
 			r.Revision = existing.Revision + 1
 		}
-		return e.Prefix, nil
+		return authorized(e.Prefix), nil
+	}
+	// A record already written with these ranges held them first. It stays, so
+	// it still takes the key's changes, which may take access away. A grant that
+	// a revoked or replaced endpoint ended isn't renewed until the conflict is
+	// over.
+	written := existing != nil && existing.Owner == string(key.UID) && sameAssignment(existing.Assigned, r.Assigned)
+	conflict := func(out keyOutcome) (keyOutcome, *keyOutcome) {
+		if written {
+			r.EndpointHostname, r.EndpointRevision = existing.EndpointHostname, existing.EndpointRevision
+			r.Revision = existing.Revision
+			return out, nil
+		}
+		return keyOutcome{}, &out
 	}
 	if held.err != nil {
-		return netip.Prefix{}, transient(held.err)
+		return conflict(*transient(held.err))
 	}
-	if holder := held.holder(r, name, records); holder != "" {
+	holder, pool := held.holder(r, name, records), false
+	if holder == "" {
+		holder = held.pool(r)
+		pool = holder != ""
+	}
+	if holder != "" {
 		out := refused(ReasonPrefixConflict, "the assigned ranges overlap those of "+holder)
-		if existing != nil && existing.Owner == string(key.UID) && !moved {
-			// The record held the ranges first; it stays.
-			out.keep = []string{name}
-		}
-		return netip.Prefix{}, &out
+		out.pool = pool
+		return conflict(out)
 	}
 	if moved {
 		r.Revision = existing.Revision + 1
 	}
-	return r.Assigned.Prefix, nil
+	return authorized(r.Assigned.Prefix), nil
 }
 
 // Directions of a key's traffic policy, as PolicyName takes them.
@@ -823,6 +884,8 @@ func (c *AuthorizedKeyController) policy(ctx context.Context, r *Record, directi
 		if err := c.Client.Create(ctx, &p); err != nil {
 			return nil, fmt.Errorf("create traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
 		}
+	case c.waitOnDeletingPolicies && !p.DeletionTimestamp.IsZero():
+		return nil, fmt.Errorf("traffic policy %s/%s: %w", r.VPC.Namespace, name, errPolicyDeleting)
 	case !written(&p, r.Connector, owners):
 		return nil, fmt.Errorf("traffic policy %s/%s: %w", r.VPC.Namespace, name, errPolicyTaken)
 	case !equality.Semantic.DeepEqual(p.Spec, *spec) || p.Annotations[AnnotationPolicyOwner] != r.Owner:
@@ -851,6 +914,21 @@ func (c *AuthorizedKeyController) dropPolicies(ctx context.Context, r *Record) {
 				"policy", r.VPC.Namespace+"/"+PolicyName(r.Connector, direction), "error", err)
 		}
 	}
+}
+
+// inVPC checks that routes lie inside networks or are resolver addresses,
+// and returns the ranges key's writer assigned, which must lie inside
+// networks.
+func (c *AuthorizedKeyController) inVPC(key *galacticv1alpha1.MASQUEAuthorizedKey, routes []netip.Prefix,
+	networks []cloudv1alpha1.Network) (*Assignment, error) {
+	if err := routesInNetworks(routes, networks, c.ResolverAddresses); err != nil {
+		return nil, err
+	}
+	assigned, err := parseAssignment(key, networks)
+	if err != nil {
+		return nil, fmt.Errorf("invalid assigned ranges: %w", err)
+	}
+	return assigned, nil
 }
 
 // parseAssignment returns the ranges key's writer assigned, or nil when it
@@ -897,26 +975,6 @@ func routesInNetworks(routes []netip.Prefix, networks []cloudv1alpha1.Network, r
 		strings.Join(outside, ", "))
 }
 
-// noteOutsideRoutes logs err, a route of key outside its VPC and the resolver
-// addresses, once for each key and error. The key is still authorized.
-func (c *AuthorizedKeyController) noteOutsideRoutes(key *galacticv1alpha1.MASQUEAuthorizedKey, err error) {
-	uid := string(key.UID)
-	if err == nil {
-		delete(c.outside, uid)
-		return
-	}
-	if c.outside[uid] == err.Error() {
-		return
-	}
-	if c.outside == nil {
-		c.outside = map[string]string{}
-	}
-	c.outside[uid] = err.Error()
-	c.log().Warn("authorized key route outside its VPC; authorized for now, refused once enforcement lands",
-		"authorizedKey", key.Namespace+"/"+key.Name, "vpc", key.Spec.VPCRef.Namespace+"/"+key.Spec.VPCRef.Name,
-		"error", err)
-}
-
 // ParseResolverAddresses parses the platform's private DNS resolver
 // addresses: global unicast IPv6 addresses, bare or as a /128. A wider
 // range is refused, since a key's route anywhere inside it would be
@@ -948,13 +1006,15 @@ func sameAssignment(a, b *Assignment) bool {
 
 // heldRanges is what one Sync knows to hold ranges besides the records it
 // reconciles: the ledgers of the namespace, the key-bound records of other
-// cells, and the UIDs of the keys that are present and enabled. unread names
-// the ledger ConfigMaps that do not decode, whose ranges are unknown, and err
-// is set when the ledgers could not be listed at all.
+// cells, the workload identity pools, which only AuthorizedKeyController sets,
+// and the UIDs of the keys that are present and enabled. unread names the
+// ledger ConfigMaps that do not decode, whose ranges are unknown, and err is
+// set when the ledgers or the pools could not be listed at all.
 type heldRanges struct {
 	ledgers []Ledger
 	unread  []string
 	foreign []*Record
+	pools   []galacticv1alpha1.EdgeService
 	live    map[string]bool
 	err     error
 }
@@ -986,6 +1046,18 @@ func (c *AuthorizedKeyController) vpcLedgers(ctx context.Context) ([]Ledger, []s
 	return out, unread, nil
 }
 
+// fullest returns the entries of the fullest of ledgers in cell, retired
+// ones included, as a share of MaxEntries, or 0 when cell has none.
+func fullest(ledgers []Ledger, cell string) float64 {
+	n := 0
+	for i := range ledgers {
+		if ledgers[i].Cell == cell {
+			n = max(n, len(ledgers[i].Entries))
+		}
+	}
+	return float64(n) / MaxEntries
+}
+
 // holder names what already holds a range overlapping r's assigned ranges
 // in r's VPC, or returns "" when they are free. A key-bound record of this
 // cell holds its ranges while its owner is present and enabled, so the
@@ -1002,7 +1074,9 @@ func (h *heldRanges) holder(r *Record, name string, records map[string]*Record) 
 		return o != nil && (o.Prefix.Overlaps(r.Assigned.Prefix) || o.Prefix.Overlaps(r.Assigned.Pool) ||
 			o.Pool.Overlaps(r.Assigned.Prefix) || o.Pool.Overlaps(r.Assigned.Pool))
 	}
-	for other, o := range records {
+	// In order, so that of several holders every sync names the same one.
+	for _, other := range slices.Sorted(maps.Keys(records)) {
+		o := records[other]
 		if other != name && o.VPC.UID == r.VPC.UID && h.live[o.Owner] && overlaps(o.Assigned) {
 			return "the key " + o.PublicKey + " holds on " + o.EndpointHostname
 		}
@@ -1020,6 +1094,19 @@ func (h *heldRanges) holder(r *Record, name string, records map[string]*Record) 
 	for _, l := range h.ledgers {
 		if l.VPC.UID == r.VPC.UID && overlaps(&Assignment{Prefix: l.Connectors, Pool: l.Pools}) {
 			return "the VPC's allocation ledger in cell " + l.Cell
+		}
+	}
+	return ""
+}
+
+// pool names the workload identity pool of r's VPC that carries a range
+// overlapping r's assigned ranges, or returns "" when none does. It counts the
+// pools an operator applied as well as those the authority wrote.
+func (h *heldRanges) pool(r *Record) string {
+	for i := range h.pools {
+		if h.pools[i].Namespace == r.VPC.Namespace && h.pools[i].Spec.VPCRef.UID == r.VPC.UID &&
+			carries(&h.pools[i], r.Assigned.Prefix, r.Assigned.Pool) {
+			return "the workload identity pool of VPC " + r.VPC.Selector()
 		}
 	}
 	return ""

@@ -42,8 +42,8 @@ const (
 	loadExpiryBound = time.Second
 	// loadRecoveryWait bounds how long resources may take to return to
 	// their level before the run once every client has gone. It exceeds the
-	// 30 s QUIC idle timeout, which is how the server learns of a client that
-	// vanished without closing its connection.
+	// 25 s the server takes to notice a client that vanished without closing
+	// its connection; see livenessTimers.
 	loadRecoveryWait = 40 * time.Second
 	// loadGoroutineSlack is how many goroutines above that level still
 	// count as recovered.

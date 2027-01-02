@@ -17,8 +17,10 @@ the agent reading ConfigMaps at all.
 | CRDs                  | `config/crd`                                          | `BGPRouter` and the objects it reads, plus `FabricRouterRevision`, `FabricRouterDeployment`, `FabricReleaseAuthorization`, `FabricRolloutPolicy`, `FabricEndpoint` and `FabricTopology`. Needs Kubernetes 1.32 or later.                   |
 | Revision compiler     | `config/fabric-router-controller` and its `base/`     | `fabric-router-controller run` compiles every fabric-class `BGPRouter` into immutable revisions and reports the result on the router. It writes no FRR.                                                                                    |
 | Rollout manager       | `config/fabric-router-controller/components/rollout`  | Adds `--rollout`: one `FabricRouterDeployment` per compiled router, and the controller that runs release authorizations.                                                                                                                   |
-| Node agent activation | `config/fabric-router/components/activation`          | `fabric-config-agent` acts on its node's deployment: stages candidates, and on the CRD source activates the active revision. Adds a host state directory and `/etc/machine-id`.                                                            |
+| Node agent activation | `config/fabric-router/components/activation`          | `fabric-config-agent` acts on its node's deployment: stages candidates, and on the CRD source activates the active revision. Reports FRR's session state on the status of its router's peers. Adds a host state directory and `/etc/machine-id`.                                                            |
 | Topology generator    | `config/fabric-router-controller/components/topology` | Adds `--topology`: generates `BGPPeer`s from `FabricTopology` relationships and `FabricEndpoint` records, with its own RBAC, which writes peers only in `galactic-system`. Optional; see [Generating peers from a topology](#generating-peers-from-a-topology). |
+
+The revision compiler's base makes no control-plane placement choice. To keep its pod off control-plane nodes, include `config/components/avoid-control-plane`; see [Keeping the controllers off control-plane nodes](../controller/README.md#keeping-the-controllers-off-control-plane-nodes).
 
 Install the first four in that order; the topology generator can come at any
 point after the compiler. Each one is safe on its own. Node agent
@@ -72,6 +74,12 @@ Every fabric-router pod shares one ServiceAccount, so an admission policy, not
 RBAC, keeps a node from reporting for another: the agent may write only the
 status of the deployment targeting the Node its token is bound to, by name and
 UID.
+
+That does not hold for peer status. The agent also patches `bgppeers/status`
+for the peers that name its router, and no policy can tie a node to its
+router's peers, so a compromised node could write session state for any peer
+in the namespace. Treat peer status as reporting, never as an input to a
+decision that needs a trustworthy source.
 
 ### Enrolling a node
 
@@ -223,9 +231,9 @@ fails. It sets `FABRIC_CONFIGMAPS=false` on `frr-init` and `config-agent`, and
 deletes the `fabric-router-configmaps` Role and RoleBinding, so the agent
 neither reads, watches nor raises events on any ConfigMap, the node's own or the
 legacy shared `fabric-config`, and could not if it tried. It keeps the events
-permission, for the `MappedNextHopReset` events on the agent's own Pod. The
-opt-in fabric-api sidecar's `fabric-api` ConfigMap (the cell's site and name)
-is not routing configuration and stays.
+permission, for the `MappedNextHopReset` and `UnboundSessionReset` events on
+the agent's own Pod. The opt-in fabric-api sidecar's `fabric-api` ConfigMap
+(the cell's site and name) is not routing configuration and stays.
 
 With it, `frr-init` starts FRR as follows, and never from a ConfigMap:
 
@@ -528,6 +536,45 @@ record of this cell disagrees with its `BGPRouter`, and `Conflict` True means
 a record whose name sorts first holds its identity or an address. Either way topologies do not
 peer over it, and keep the sessions they already generated toward it.
 
+## BFD on fabric sessions
+
+BFD detects a dead neighbor in a fraction of a second, where BGP alone waits
+for the hold time (180 s under FRR's traditional defaults). That matters when
+a session crosses a switched layer, where the port stays up after the
+neighbor fails.
+
+1. List the profiles in the class's `FRRRouterParameters`. Its spec is
+   immutable, so adding a profile means a new parameters object and a
+   `parametersRef` change on the `BGPRouterClass`:
+
+   ```yaml
+   spec:
+     bfdProfiles:
+       - name: fabric
+         detectMultiplier: 3
+         receiveIntervalMilliseconds: 300
+         transmitIntervalMilliseconds: 300
+   ```
+
+   An unset field keeps bfdd's default: multiplier 3, intervals of 300 ms.
+2. Name a profile in `spec.transport.bfdProfile` on a `BGPPeer`, on a
+   `BGPPeerProfile` (where a member peer's own value overrides it), or in a
+   `FabricTopology` relationship's `transport` settings.
+
+The compiler renders the profile in a `bfd` block, and renders
+`neighbor <address> bfd profile <name>` for the session. It refuses a
+reference to a profile that the parameters do not list. `import` reads the
+same constructs back. It refuses other `bfd` block settings, and a bare
+`neighbor <address> bfd` that names no profile. The legacy `BGPPeer`
+`spec.bfd` field is still refused.
+
+The fabric-router image runs `bfdd` on every node. The exporter's `bfd`
+collector reports each session's state as `frr_bfd_peer_state`. A node whose
+`fabric-router.<node>` ConfigMap overrides `daemons` must also set
+`bfdd=yes`. Otherwise the collector cannot read bfdd,
+`frr_collector_up{collector="bfd"}` drops to 0, and
+`FabricRouterExporterCollectorFailing` fires.
+
 ## Metrics and alerts
 
 `config/monitoring` scrapes `fabric-router-controller` on port `metrics` (9185)
@@ -611,7 +658,7 @@ Each carries a `runbook_url` into infra's galactic runbook, anchored at the
 alert's name. Only the leader exports the fleet, and a leader change leaves
 its series absent for up to about a minute, so the rules read each series'
 last value over 2 minutes and aggregate away only `pod` and `instance`, the
-labels that differ between the two replicas: a leader change neither resets a
+labels that differ between replicas: a leader change neither resets a
 pending alert nor resolves a firing one, and an alert on a deleted deployment
 or a finished release clears up to 2 minutes late. Every other label is kept,
 so where the rules run centrally over many clusters an alert carries its

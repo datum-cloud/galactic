@@ -9,14 +9,15 @@ import (
 	"strconv"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/safchain/ethtool"
 	"golang.org/x/sys/unix"
+
+	"go.datum.net/galactic/internal/plumbing/ethfeat"
 )
 
 // Reader is the part of ethtool the collector uses, so tests can substitute a
-// fake. *ethtool.Ethtool satisfies it.
+// fake. ethfeat.Reader satisfies it.
 type Reader interface {
-	DriverInfo(intf string) (ethtool.DrvInfo, error)
+	DriverInfo(intf string) (ethfeat.DrvInfo, error)
 	Stats(intf string) (map[string]uint64, error)
 }
 

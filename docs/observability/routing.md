@@ -7,8 +7,10 @@ routers, and GoBGP (`galactic-router`) carries tenant EVPN/VPN routes.
 
 ### Underlay — `frr_*`
 
-Exported by the `frr-exporter` sidecar with the `bgp`, `bgp6` and
-`bgp.advertised-prefixes` collectors on; OSPF and BFD are off.
+Exported by the `frr-exporter` sidecar with the `bgp`, `bgp6`,
+`bgp.advertised-prefixes` and `bfd` collectors on; OSPF is off. BFD
+sessions exist only for peers whose transport names a BFD profile (see
+[fabric routing](../fabric-routing/topology.md)).
 
 | Metric                                           | Use                                                                                          |
 | ------------------------------------------------ | -------------------------------------------------------------------------------------------- |
@@ -16,6 +18,8 @@ Exported by the `frr-exporter` sidecar with the `bgp`, `bgp6` and
 | `frr_bgp_peer_uptime_seconds`                    | Resets on every session drop, so `resets()` counts flaps                                     |
 | `frr_bgp_peer_prefixes_received_count_total`     | Prefixes received per peer; a gauge despite the `_total` suffix                              |
 | `frr_bgp_peer_prefixes_advertised_count_total`   | Prefixes advertised per peer                                                                 |
+| `frr_bfd_peer_state`                             | `1` up, `0` down, per BFD session; only peers naming a BFD profile have one                  |
+| `frr_bfd_peer_uptime`                            | Seconds since the BFD session came up; resets on every BFD drop                              |
 | `frr_collector_up`                               | `0` means the exporter can't read FRR, so every other `frr_*` on that node is stale          |
 
 ```promql
@@ -36,6 +40,8 @@ frr_bgp_peer_prefixes_received_count_total < 0.5 * (frr_bgp_peer_prefixes_receiv
 | ------------------------------------------------- | --------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `fabric_router_bgp_mapped_nexthop`                | gauge     | `peer`                   | `1` when a session from a global IPv6 address announces an IPv4-mapped next hop (`::ffff:<router-id>`); remote sites then lose their routes to this node's locators and NAT shards   |
 | `fabric_router_bgp_mapped_nexthop_resets_total`   | counter   | `peer`                   | Hard resets the agent issued to clear a mapped next hop                                                                                                                              |
+| `fabric_router_bgp_unbound_session`               | gauge     | `peer`                   | `1` when an established session to a directly connected peer is bound to no interface (FRR's non shared network, zero next hops); the session then accepts no routes from that peer |
+| `fabric_router_bgp_unbound_session_resets_total`  | counter   | `peer`                   | Hard resets the agent issued to bind an unbound session                                                                                                                              |
 | `fabric_router_bgp_uninstalled_routes`            | gauge     | `afi` (`ipv4`, `ipv6`)   | Prefixes zebra has a BGP route for but that have no kernel route from any protocol                                                                                                   |
 | `fabric_router_connected_routes_missing`          | gauge     | `afi` (`ipv4`, `ipv6`)   | Global addresses on `lo` with no selected connected route in zebra, so `redistribute connected` does not announce them; detection only                                               |
 
@@ -72,6 +78,27 @@ metrics, lives with the rest of the operator guide in
 metrics. `BGPPeer` status (`STATE=Established`), its events and the BMP
 stream carry the detail behind the session metrics: the FSM state and the
 disconnect reason.
+
+#### Where to read session state
+
+Which process reports a peer's session depends on what runs its router:
+
+| Router                                          | Reported by           | Read it from                                                                                                              |
+| ----------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| GoBGP (a `BGPRouter` without `routerClassName`) | `galactic-router`     | `BGPPeer` status and `galactic_router_peer_established`, refreshed every 30s                                              |
+| FRR (a `BGPRouter` with `routerClassName`)      | `fabric-config-agent` | `BGPPeer` status, read from FRR every 15s; `vtysh -c "show bgp summary"` and `frr_bgp_peer_state` show the same sessions |
+
+Both set `status.sessionState` and the `Ready` condition the same way: `Ready`
+is true only when the session is Established, and otherwise false with the FSM
+state as the reason. An FRR peer with no status yet is one the agent could not
+match to an FRR neighbor by address, for example a neighbor FRR names by
+interface. The agent ends a pass that takes longer than 10s. A peer whose session FRR no
+longer lists, or that stays unreadable for three reads in a row (about 45s),
+goes to `Unknown` with `Ready` false, so a router never stays `Ready` on a
+state the agent can no longer see. A fabric `BGPRouter` reports `status.peers` (total and established)
+and a `Ready` condition from its peers' status, so it lags the agent by one
+read. The `galactic_router_*` peer metrics cover GoBGP routers only; for FRR
+routers use the `frr_*` metrics above.
 
 ```promql
 sum by (node, kind) (galactic_router_route_install_failing) > 0

@@ -1,6 +1,6 @@
 # Egress translation configuration
 
-`galactic-nat` provides sharded stateful NAT66 and NAT64. Use [deployment](deployment.md) for installation and verification, [active/active egress](active-active.md) for hashed shard selection, and [the rollout checklist](active-active-rollout.md) for qualification and rollback.
+`galactic-nat` provides sharded stateful NAT66 and NAT64. Use [deployment](deployment.md) for installation and verification, [active/active egress](active-active.md) for hashed shard selection, and [the rollout checklist](active-active-rollout.md) for qualification and rollback. [Dedicated egress addresses](dedicated-egress.md) is the operator guide for per-workload exit addresses.
 
 ## `galactic-nat` configuration (`internal/config/nat.go`)
 
@@ -12,17 +12,25 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_NAT` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option             | Environment Variable             | CLI Flag                  | Default       | Required |
-| ------------------ | -------------------------------- | ------------------------- | ------------- | -------- |
-| Node name          | `GALACTIC_NAT_NODE_NAME`         | `--node-name`             | —             | Yes      |
-| Uplink interfaces  | `GALACTIC_NAT_UPLINK_INTERFACES` | `--nat-uplink-interfaces` | auto-detected | No       |
-| XDP attach mode    | `GALACTIC_NAT_XDP_ATTACH`        | `--nat-xdp-attach`        | `direct`      | No       |
-| Datapath enabled   | `GALACTIC_NAT_DATAPATH_ENABLED`  | `--nat-datapath-enabled`  | `true`        | No       |
-| SRv6 source filter | `GALACTIC_NAT_SRV6_SOURCE_FILTER` | —                         | `off`         | No       |
-| Echo responder     | `GALACTIC_NAT_ECHO_RESPONDER`    | `--nat-echo-responder`    | `false`       | No       |
-| Procfs sysctl root | `GALACTIC_NAT_PROC_SYS_PATH`     | `--nat-proc-sys-path`     | `/proc/sys`   | No       |
-| Metrics port       | `GALACTIC_NAT_METRICS_PORT`      | `--metrics-port`          | `9182`        | No       |
-| gRPC health port   | `GALACTIC_NAT_GRPC_HEALTH_PORT`  | `--grpc-health-port`      | `5182`        | No       |
+| Option                | Environment Variable               | CLI Flag                  | Default                                  | Required |
+| --------------------- | ---------------------------------- | ------------------------- | ---------------------------------------- | -------- |
+| Node name             | `GALACTIC_NAT_NODE_NAME`           | `--node-name`             | —                                        | Yes      |
+| Uplink interfaces     | `GALACTIC_NAT_UPLINK_INTERFACES`   | `--nat-uplink-interfaces` | auto-detected                            | No       |
+| XDP attach mode       | `GALACTIC_NAT_XDP_ATTACH`          | `--nat-xdp-attach`        | `direct`                                 | No       |
+| XDP native or generic | `GALACTIC_XDP_MODE`                | `--xdp-mode`              | `auto`                                   | No       |
+| Datapath enabled      | `GALACTIC_NAT_DATAPATH_ENABLED`    | `--nat-datapath-enabled`  | `true`                                   | No       |
+| SRv6 source filter    | `GALACTIC_NAT_SRV6_SOURCE_FILTER`  | —                         | `off`                                    | No       |
+| Echo responder        | `GALACTIC_NAT_ECHO_RESPONDER`      | `--nat-echo-responder`    | `false`                                  | No       |
+| Exit session budget   | `GALACTIC_NAT_EXIT_SESSION_BUDGET` | —                         | `4096`                                   | No       |
+| Exit drain limit      | `GALACTIC_NAT_EXIT_DRAIN_LIMIT`    | —                         | `5m`                                     | No       |
+| Exit hold drain       | `GALACTIC_NAT_EXIT_HOLD_DRAIN`     | —                         | `5m`                                     | No       |
+| Node egress mode      | `GALACTIC_NAT_NODE_EGRESS_MODE`    | —                         | `ordered`                                | No       |
+| Originate exit prefixes | `GALACTIC_NAT_ORIGINATE_EXIT_PREFIXES` | —                  | `false`                                  | No       |
+| Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`       | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
+| Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`       | `--worker-socket`         | empty (off)                              | No       |
+| Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`   | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
+| Metrics port          | `GALACTIC_NAT_METRICS_PORT`        | `--metrics-port`          | `9182`                                   | No       |
+| gRPC health port      | `GALACTIC_NAT_GRPC_HEALTH_PORT`    | `--grpc-health-port`      | `5182`                                   | No       |
 
 `config/galactic-nat/base/daemonset.yaml` leaves `GALACTIC_NAT_XDP_ATTACH`
 at the binary's default, `direct`. `dispatch` is the mode to move to: it is
@@ -53,6 +61,28 @@ default route or a BGP-learned route, skipping tunnels, VRF slaves and
 loopback (`attach.DetectUplinks`). Either way a bonding master resolves to
 its slaves, never to itself, since native XDP on a master is unreliable
 (`natattach.ResolveUplinks`).
+
+A tagged (802.1Q) uplink is named by its VLAN netdevice, such as `bond0.101`.
+The XDP program runs on that VLAN netdevice in generic mode, whatever
+`GALACTIC_XDP_MODE` selects for the rest of the host, and a translated packet
+routed through it leaves through the VLAN's parent with exactly that uplink's
+tag. See the
+[XDP attach mode guide](../operations/xdp-attach-mode.md#vlan-netdevices-always-use-generic-mode).
+
+Every uplink, named or detected, is checked against the
+[transport contract](../designs/vlan-transport/contract.md#validation) before
+its bond is expanded or anything is attached. `galactic-nat` refuses to start
+on an uplink that does not exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN
+stacked on another VLAN, a VLAN whose parent is missing, is a bond member or
+is not a NIC or bond, or an uplink named twice (`sides_overlap`). The error
+and the log name the interface and the rule. The shard re-checks on every link
+or route change; a failure then turns readiness off, keeps the current
+attachments, and is logged once until it changes or clears.
+
+The shard reports each uplink as the interface it was given, such as `bond0`,
+never as the bond's members, in `galactic_transport_side_info` and the
+`transport: resolved side` log line. Refusals are counted in
+`galactic_transport_validation_failures_total` by rule.
 
 Set it on a node where detection is ambiguous — typically one whose
 management NIC carries the IPv6 default route, as Kind's `eth0` does in the
@@ -107,6 +137,15 @@ used for the forwarding sysctls and to check coverage. An uplink
 whose traffic does not reach the shard's program is reported missing the
 same way.
 
+**`--xdp-mode` / `GALACTIC_XDP_MODE`**
+Whether every XDP attachment on the host runs in native or generic mode:
+`auto` (the default) decides from the host's NIC drivers, and `native` or
+`generic` forces that mode. It has no `GALACTIC_NAT` prefix: `galactic-gateway`
+reads the same name, and both must resolve the same mode on a host. A shard
+that resolves a different mode from a live `galactic-gateway` on the same host
+fails at startup. Any other value fails validation. See
+[Forcing a mode](../operations/xdp-attach-mode.md#forcing-a-mode).
+
 **`--nat-xdp-attach` / `GALACTIC_NAT_XDP_ATTACH`**
 How the datapath reaches its uplinks' XDP hook: `direct` or `dispatch`. The
 retired `chain` is read as `dispatch`, with a warning. Any other value fails
@@ -158,6 +197,10 @@ the gateway joins the dispatcher.
   counts as uncovered until it is migrated, one bond member at a time under
   the same lock, keeping every slot, lease and role.
 
+  A restarted shard takes its role, and the dispatcher where no other
+  datapath uses it, off every interface it no longer selects. See
+  [interfaces a component no longer selects](../operations/xdp-attach-mode.md#interfaces-a-component-no-longer-selects).
+
   The dispatcher stays attached after the shard is removed from a node.
   [Detach it](../operations/xdp-attach-mode.md#detaching-the-dispatcher)
   before rolling back to an image that predates dispatch mode, which would
@@ -198,6 +241,141 @@ node where something else already turned forwarding on passes with the
 default too. SELinux policy on an enforcing node can still refuse the write,
 and the shard then says so at startup.
 
+**`GALACTIC_NAT_EXIT_SESSION_BUDGET`**, **`GALACTIC_NAT_EXIT_DRAIN_LIMIT`**
+Environment-only settings for dedicated egress sessions. The datapath keeps
+the sessions of a workload that holds an exit rule in a table of their own,
+which never evicts. It holds 65536 sessions, two rows each. The budget is the
+number of those sessions one rule may hold open; a rule at its budget refuses
+new dedicated sessions and counts them, and no other rule's sessions and no
+shared session is touched. It must be between 1 and 32768, half the table. `ExitTables.Put`
+refuses a rule that takes the budgets of all rules together past the
+table's 65536 sessions, so a rule under its budget is never refused by the full
+table because of its neighbours; `exit_table_full` is therefore not expected
+while the control plane keeps to this, and is counted apart from
+`exit_budget` if it ever happens. The refusal is an error that the dedicated egress
+controller reports in a rule's status. The drain limit is the longest a removed exit prefix may keep
+claiming its replies, a Go duration between `1s` and `1h`. Zero, or a value
+above the maximum, is refused at startup. The NAT64 and NAT66 paths translate dedicated
+flows (see below).
+
+**`GALACTIC_NAT_EXIT_HOLD_DRAIN`** is no longer used by dedicated egress. A draining shard keeps its rules and advertises their prefixes with no hold, so nothing waits on this value. The shard still publishes it as `status.drainHold`, and a value of zero or above `1h` is refused at startup. See [active/active egress](active-active.md#dedicated-egress-placement).
+
+**`GALACTIC_NAT_ORIGINATE_EXIT_PREFIXES`**, when `true`, has the shard write, for each dedicated exit prefix it serves, a `Discard` `BGPStaticRoute` and a unicast `BGPAdvertisement` on the node's fabric router, and update or delete them on the same events as the rule's EVPN advertisement. The fabric router applies them only when a fabric release promotes a revision that contains them, so the border changes on the next release, not when the rule does. It defaults to `false`, and while it is off the shard removes any such objects it wrote. The shard's role needs `bgpstaticroutes` (see `config/galactic-nat/rbac.yaml`). What stays yours, such as the border export policy, is in [dedicated egress](dedicated-egress.md#let-the-shard-originate-the-route).
+
+**`GALACTIC_NAT_NODE_EGRESS_MODE`** is the egress mode of `galactic-cni` on the same node, `ordered` (the default) or `hashed`. It must match `GALACTIC_CNI_EGRESS_MODE` there. A node in hashed mode places no dedicated egress workload on its shard, so a shard set to `hashed` holds no dedicated rule: it removes the entries of every rule, advertises nothing for them, and for a workload on its node reports `Applied` and `PlacementPinned` False with reason `HashedEgressMode` on the rule. Any other value is refused at startup. The two settings are not checked against each other. A shard left at `ordered` on a hashed-mode node programs and advertises the rule while the node writes no row, so flows that the hash sends to that shard use the dedicated addresses and the rest use shared egress. A shard set to `hashed` on an ordered-mode node holds nothing, and the node reports a gap. See [dedicated egress](dedicated-egress.md#placement).
+
+Dedicated egress rules name a tenant the way the datapath's session key does,
+by `encap_src` and `tenant_arg`, together with the workload's private block.
+`encap_src` is the tenant's source SID: the worker node's address with the
+VPC's Argument written into it, so it is one address per VPC per node, and two
+VPCs on one node can hold the same block. `tenant_arg` depends on how the packet
+arrives. Over the fabric it is read from the outer destination, which is the
+shard's own SID, so it is the shard's constant. On a pair's NAT end, which
+carries a bare packet from a workload on the shard's own node, it is the VPC's
+Argument. The NAT64 and NAT66 paths read both from the packet they already parse and
+look the rule up with them. A rule holds a set of such entries and `Put` replaces the whole set at once,
+with rollback if a write fails: one entry for each private block of the
+workload, for each `tenant_arg` its packets carry, on each node it runs on. A
+workload whose packets can arrive both ways therefore needs two entries for each
+block, one with the shard's `tenant_arg` and one with the VPC's, both with the
+same `encap_src`. A move to another node is two calls: a set holding the old and
+the new entries, then one holding only the new, so both nodes resolve until the
+old entries are removed. An entry another rule holds for the same tenant is a
+conflict. A rule's exit prefixes must not overlap another rule's, and must not
+contain the shard's own shared addresses, mapped IPv4 ones included. `Put` also
+deletes expired draining entries that overlap the new prefixes, since an expired
+host entry would win the longest match over a live subnet that covers it.
+
+A workload that holds a rule selects its IPv4 exit address with the low 32 bits
+of its private source address, and does nothing else. A NAT64 flow whose
+selected address is one of the rule's live prefixes leaves from that address,
+with its session in the dedicated table, and replies addressed to it are claimed
+and translated back. Any other flow of the workload, such as DNS or package
+updates, leaves from the shared address as before. The `fallback_shared` exit
+counter counts those packets one by one, not once per flow. An address of the
+rule that another rule holds is never selected. A prefix that is draining, a
+rule that is not in effect and a rule with no budget take no new flow, but a
+flow that is already open keeps its dedicated address, outbound as well as
+inbound, so it does not break; only a new flow falls back to the shared
+address. A flow that was already open on the shared address when a rule or a
+prefix arrived stays on it, so it does not break: a flow with no dedicated
+session is looked up once in the shared table before it takes a dedicated
+address. At its deadline a draining prefix is absent to the flow selection and
+to the reply claim alike, and every flow on it falls back. An exit prefix that
+contains an address of the node, one of `ExitTables.Reserved`, is refused, since
+the dispatcher claims every packet for an exit address and would cut off
+traffic to the node; `LocalAddrs` lists the node's own addresses for it. `ExitRule.Suspended` lists prefixes of
+the allow-list that an operator has cut off. `Put` writes each as an entry of
+its own with the suspended flag, inside the wider live prefix of the same rule,
+and does not take it for an overlap; a rewrite of the rule keeps it until the
+rule stops listing it. A suspended prefix is never drained. Suspending an
+address releases its dedicated sessions: the `Put` that first lists it deletes
+both rows of each and gives the rule their places back, so they stop counting
+against the budget and the workload's other addresses can open flows. Lifting
+the suspension, with the prefix around it live, deletes the entry. When the
+prefix around it is removed, the entry stays suspended and goes with that prefix
+at its deadline, so removing the prefix never brings the address back; a
+removal with no drain takes it at once. A flow that
+selects a suspended address, and any packet addressed to it, including a reply
+on an open session, is dropped and counted as `exit_suspended`. `Counts` reports
+suspended entries apart from live and draining ones, and `LookupExit` reports
+the flag. A Fragmentation Needed about a dedicated flow comes from the
+flow's own exit address. A ping to an exit address is not answered. A
+dedicated session's two rows share one expiry and each packet in either
+direction moves it, so a sweep never removes half of a live session. A
+dedicated flow whose destination has all its candidate ports held is refused
+and counted as `nat64_pat_exhausted`, and no other destination is affected. An
+ICMPv6 error that a workload sends about a dedicated NAT64 flow, such as a Packet
+Too Big, is translated like one about a shared flow, but leaves from the flow's
+exit address and quotes the dedicated session's port. It is translated only when
+the error's destination is the peer whose packet it quotes, and not for an
+address that is suspended.
+
+A flow of a workload that holds a rule leaves from the exit address its
+source selects, in the IPv6 path. A rule names up to 16 IPv6 bases, each a /96
+(`IPv6Bases`, written to `nat_exit_bases` before the rule's blocks). The exit
+address is a base's top 96 bits with the low 32 bits of the workload's private
+source address, and the first base whose address falls in one of the rule's
+exit prefixes wins. A flow that no base serves leaves from the shared address
+and is counted in `fallback_shared`, the same as a draining prefix, which takes no new
+flow. A flow that is already open keeps its address whatever the rule says
+afterwards: a base ahead of it gaining an allowed prefix, its base being
+replaced while the prefix drains, or the rule leaving effect does not move it,
+and only a new flow takes the first allowed base. A flow open on the shared
+address when the rule or the prefix arrived stays on it, as for IPv4. A reply
+is delivered only to the workload of the rule that holds the exit address now,
+so after a prefix moves to another rule the old sessions' replies are dropped.
+The suspended marker, written by the shard control loop once it lands, makes
+a suspended address drop a new flow that selects it and the replies to its
+open sessions, counted as `exit_suspended` and `suspended`. It drops the flow
+even when a later base could serve the workload, since the first allowed
+address is the workload's address. Suspending an address releases its IPv6
+sessions as it does IPv4 ones, and a suspended entry with a deadline stops
+dropping at it. Exit prefixes must not contain an address the host owns: the
+dispatcher claims every packet for an exit address, and a rule whose prefix
+covers one of `ExitTables.Reserved` is refused for IPv6 as for IPv4. A change
+to a rule's `IPv6Bases` is written in place and is not atomic with the exit
+entries: until the write finishes a new flow may select by the old list, and
+open flows are not affected. A reply is claimed at ingress by its destination,
+the shared address or any live or draining exit address, and a reply to an
+exit address with no session is dropped as `nat66_no_return_conn`; a ping to an
+exit address is not answered. A Packet Too Big about a dedicated flow, whether
+the shard sends it or a tenant does, comes from the flow's own exit address. An
+error a workload sends about an IPv6 dedicated flow goes through the check a
+reply gets: it is refused as untranslatable when the address is suspended, past
+its deadline or held by another rule. A
+dedicated session takes a place against its rule's budget; a flow refused for
+the budget or a full table, or finding every candidate port to its destination
+held, is dropped and counted as `exit_budget`, `exit_table_full` or
+`nat66_pat_exhausted`, and leaves other rules and the shared table alone.
+
+The datapath frees an expired session row only when its key comes back, so a
+rule with short flows on new source ports would stay at its budget. The control
+plane runs `ExitTables.ReapSessions` periodically: it deletes expired rows and
+gives each rule the places of the forward rows it removed, never below zero. A
+place the datapath takes in the same instant can be lost, a few places for a
+few microseconds; `Remove` resets the count.
+
 **`GALACTIC_NAT_SRV6_SOURCE_FILTER`**
 The datapath's SRv6 source filter mode: `off`, `audit` or `enforce`.
 Environment-only. Before a tenant's encapsulated packet reaches either
@@ -223,6 +401,56 @@ bind to. Nothing populates the allow-list yet, so today `audit` and
 `galactic_nat_srv6_source_filter_populated{mode}` and
 `galactic_nat_srv6_source_filter_allow_entries` alongside. Roll out with
 `audit` first and move to `enforce` once the denials are understood.
+
+**`--worker-socket` / `GALACTIC_NAT_WORKER_SOCKET`**
+Galactic Worker's socket, normally `/run/galactic-worker/worker.sock`. When
+set, the shard serves the tenants on its own node through each VPC's
+service-internal veth pair instead of only over the fabric
+([Worker contract](../worker/contract.md#local-handoffs)):
+
+1. It finds this node's `EgressShard` once the datapath is programmed with it,
+   and the VPCs with a `VPCAttachment` on this node.
+2. For each VPC it asks Worker for a `local.veth_pair` claim whose attachment
+   and one destination are that `EgressShard`.
+3. For each pair Worker reports, it attaches `nat_ingress` native to the
+   pair's NAT end, whatever mode the uplinks use, with a bpf link pinned under
+   `/sys/fs/bpf/galactic-nat/links`, and writes `nat_local_pair` and
+   `nat_local_return`. The VPC's sessions are keyed by the tenant SID Worker
+   reports, the node's source SID completed with the VPC's Argument, so the
+   one session table serves both the pairs and the uplinks.
+4. A reply for such a session goes back into its pair unencapsulated; every
+   other reply is encapsulated toward its tenant's node as before.
+
+A translated packet leaves the pair's NAT end through a native
+`XDP_REDIRECT` to an uplink. Before every claim pass, which runs at least
+every 5 seconds, the shard reads each uplink's XDP features from the kernel.
+For a VLAN uplink it reads the lower device, where `nat.c` sends tagged
+frames. While any of them does not accept native redirects, the shard
+releases every claim and requests none, so this node's tenants keep reaching
+a shard over the fabric. `galactic_nat_local_handoff_ready` is then 0 for
+every VPC with reason `EgressXDPTransmitUnsupported`, and the log names the
+uplink. A veth uplink accepts native redirects only while its peer runs an
+XDP program or has GRO on. When the kernel cannot report an uplink's
+features, the shard logs a warning and claims its pairs anyway.
+
+Empty, the default, leaves all of this off. The shard then claims no pair and
+behaves exactly as without Worker. The pinned links and rows survive a
+restart, so a pair keeps translating while the process is down; the next
+process prunes the ones whose claim it no longer holds once every claim has
+reported. A process that starts with this empty, or with the datapath
+disabled, removes every pinned link under `links` and every row of
+`nat_local_pair`, `nat_local_return` and `nat_vlan_egress` at startup, so its
+pairs stop translating at once rather than when Worker withdraws their
+claims. Before uninstalling galactic-nat from a node that used Worker, restart
+it once with this empty, or remove `/sys/fs/bpf/galactic-nat/links/local-*`
+and the pinned maps under `/sys/fs/bpf/galactic-nat` by hand.
+`galactic_nat_worker_session_up`, `galactic_nat_worker_capability_available`,
+`galactic_nat_local_handoff_ready` and `galactic_nat_local_packets_total`
+report the integration's state.
+
+**`--worker-token-file` / `GALACTIC_NAT_WORKER_TOKEN_FILE`**
+The projected ServiceAccount token, audience `galactic-worker`, the shard
+presents to Worker.
 
 ### Capabilities and host requirements
 
@@ -256,6 +484,7 @@ with in status.
 | `spec.shardAddressIPv4`            | No       | `string` | IPv4 masquerade source. Setting it, with `nat64Prefix`, enables NAT64. Write-once.                     |
 | `spec.nat64Prefix`                 | No       | `string` | The fabric-wide `/96` this shard translates to IPv4. Set together with `shardAddressIPv4`. Write-once. |
 | `spec.translateWellKnownPrefix`    | No       | `bool`   | Also translate the RFC 6052 Well-Known Prefix `64:ff9b::/96`. Requires `nat64Prefix`. Mutable.         |
+| `spec.disableDedicatedEgress`      | No       | `bool`   | Turn dedicated egress off on this shard without a restart. Mutable. See below.                         |
 | `status.shardSID`                  | —        | `string` | The SID the datapath is programmed with.                                                               |
 | `status.shardAddressIPv6`          | —        | `string` | The IPv6 masquerade source the datapath is programmed with. Empty means no NAT66.                      |
 | `status.shardAddressIPv4`          | —        | `string` | The IPv4 masquerade source the datapath is programmed with. Empty means no NAT64.                      |
@@ -385,7 +614,8 @@ spec:
 `config/galactic-nat/rbac.yaml` grants the `galactic-nat`
 ServiceAccount exactly: `get`/`list`/`watch`/`update`/`patch` on
 `egressshards` (+`/status`), full CRUD on `bgpadvertisements`, and
-read-only `get`/`list`/`watch` on `bgprouters` — nothing more. It
+read-only `get`/`list`/`watch` on `bgprouters` and `vpcattachments`
+(read only with `--worker-socket` set) — nothing more. It
 deliberately does **not** grant `networkegresspolicies`; that CRD belongs
 to an earlier, superseded design this sharded egress tier replaced.
 
@@ -396,10 +626,12 @@ tenant VRFs' egress routes toward — in practice its own site's edge shards, an
 install a route toward IPv4 reachability. Both are separate from anything
 on the shard nodes themselves.
 
-| Option               | Environment Variable              | Set on                                            | Default                         | Required |
-| -------------------- | --------------------------------- | ------------------------------------------------- | ------------------------------- | -------- |
-| Live shard SID list  | `GALACTIC_CNI_EGRESS_SHARD_SIDS`  | `galactic-cni`'s `install-cni` **init** container | _(empty — no shard configured)_ | No       |
-| NAT64 prefixes       | `GALACTIC_CNI_NAT64_PREFIX`       | `galactic-cni`'s `install-cni` **init** container | _(empty — no NAT64)_            | No       |
+| Option               | Environment Variable                     | Set on                                            | Default                                        | Required |
+| -------------------- | ---------------------------------------- | ------------------------------------------------- | ---------------------------------------------- | -------- |
+| Live shard SID list  | `GALACTIC_CNI_EGRESS_SHARD_SIDS`         | `galactic-cni`'s `install-cni` **init** container | _(empty — no shard configured)_                | No       |
+| Per-node shard order | `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` | `galactic-cni`'s `install-cni` **init** container | _(unset — every node uses the shared list)_    | No       |
+| Per-node NAT64 list  | `GALACTIC_CNI_NAT64_PREFIX_BY_NODE`      | `galactic-cni`'s `install-cni` **init** container | _(unset — every node uses the cell-wide list)_ | No       |
+| NAT64 prefixes       | `GALACTIC_CNI_NAT64_PREFIX`              | `galactic-cni`'s `install-cni` **init** container | _(empty — no NAT64)_                           | No       |
 
 One SID per shard covers both address families, so enabling NAT64 adds no
 entry to the SID list — only the prefixes.
@@ -416,6 +648,12 @@ alongside the `::/0` default. Both point at the same shard SID, so the second ro
 exists to make the prefix reachable where no default route covers it — a
 fabric may offer NAT64 without NAT66, and then there is no default for that
 traffic to fall into.
+
+`GALACTIC_CNI_NAT64_PREFIX` is one value for the whole cell, so it can name
+only prefixes every node's shard translates. A cell whose sites translate
+different prefixes sets it to one site's prefixes and gives the nodes of every
+other site their own list with
+[`GALACTIC_CNI_NAT64_PREFIX_BY_NODE`](#per-node-nat64-prefixes).
 
 `GALACTIC_CNI_EGRESS_SHARD_SIDS` is a comma-separated list of every live
 shard's `status.shardSID`, resolved with env > conflist > default
@@ -441,6 +679,90 @@ lab, dfw's two edge shards; sjc and iad list their single edge shard):
   value: "2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::"
 ```
 
+### Per-node shard order
+
+Ordered mode takes the first usable shard in the list, and every node reads
+the same list. A node that runs a shard of its own uses it first only when
+that shard comes first ([Local NAT shards](../worker/contract.md#local-nat-shards)),
+so local-first ordering needs a different order on each such node.
+`GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` gives a node its own list, in the
+syntax of `GALACTIC_CNI_EBPF_INTERFACES_BY_NODE`: entries separated by
+semicolons or newlines, each `node=sid[,sid...]`. A listed node's entry
+replaces `GALACTIC_CNI_EGRESS_SHARD_SIDS` in its conflist; a node without an
+entry keeps the shared list. For two combined nodes that each run a shard:
+
+```yaml
+- name: GALACTIC_CNI_EGRESS_SHARD_SIDS
+  value: "2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::"
+- name: GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE
+  value: |
+    edge-a=2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::
+    edge-b=2001:db8:ff01:2003:e001::,2001:db8:ff01:2002:e001::
+```
+
+Each node's tenants use their own shard, fall back to the other while it is
+down, and return when it recovers. A new attachment takes the node's own
+shard from its first ADD when the shard comes first and the VPC has its
+`egress_local_shard` row, which the Worker writes once the VPC's pair is
+serving. Without the row, ADD skips the node's own shard, which no uplink
+route reaches, and takes the next shard that resolves. When none resolves and
+the list names the node's own programmed shard, ADD succeeds and points the
+VPC at that shard ahead of the row, because the Worker writes the row only
+after the VPC's first attachment exists. NAT egress from the VPC is dropped
+until then, and stays dropped if the node runs no Worker or its allowlist does
+not give `galactic-nat` `egressShardClaims`. Compute nodes without an entry
+use the shared list. `galactic-cni init` matches entries against `NODE_NAME` and
+fails on an entry without `=`, an empty node name, a node listed twice, an
+entry with no SIDs or a SID that does not parse. Hashed mode reads neither
+list for placement.
+
+### Per-node NAT64 prefixes
+
+A node routes one translation class per prefix in its NAT64 list, and
+dedicated egress places a workload on the node's own shard only when that
+shard translates every one of them
+([Dedicated egress](dedicated-egress.md)). In a cell where each site's shards
+translate their own prefix, a node that takes the cell-wide list routes another
+site's prefix, its shard is refused, and every dedicated placement on the node
+is a gap. `GALACTIC_CNI_NAT64_PREFIX_BY_NODE` gives a node its own list, in the
+syntax of `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE`: entries separated by
+semicolons or newlines, each `node=prefix[,prefix...]`. A listed node's entry
+replaces `GALACTIC_CNI_NAT64_PREFIX` in its conflist; a node without an entry
+keeps the cell-wide list. For a site A whose shards translate
+`2001:db8:a:4000::/96` and a site B whose shards translate
+`2001:db8:b:4000::/96`:
+
+```yaml
+- name: GALACTIC_CNI_NAT64_PREFIX
+  value: "2001:db8:a:4000::/96"
+- name: GALACTIC_CNI_NAT64_PREFIX_BY_NODE
+  value: |
+    site-b-node-1=2001:db8:b:4000::/96
+    site-b-node-2=2001:db8:b:4000::/96
+```
+
+`galactic-cni init` matches entries against `NODE_NAME` and fails on an entry
+without `=`, an empty node name, a node listed twice, an entry with no
+prefixes, or a prefix that is not an IPv6 `/96`. The list takes effect when the
+node's `galactic-cni` pod restarts. The shard's `spec.nat64Prefix` is immutable,
+so change the node's list, not the shard's prefix.
+
+When a node routes a class its own shard does not translate, `galactic-cni`
+sets the shard's `NodeClassesServed` condition False with reason
+`ClassNotServed`, naming the class, and every dedicated-egress rule with a
+workload on that node reads `PlacementPinned` False with reason `PlacementGap`.
+When dedicated egress stops applying on the node, for example because it runs
+hashed egress mode, `galactic-cni` withdraws the gap: the condition becomes
+Unknown with reason `NotApplicable`.
+
+All `galactic-cni` pods share one ServiceAccount, so RBAC alone would let any
+node patch any shard's status. The `galactic-cni-shard-status`
+ValidatingAdmissionPolicy in `config/galactic-cni/status-policy.yaml` holds a
+node to the shard that targets the Node its token is bound to, and to that
+shard's `NodeClassesServed` condition: any other status field or condition must
+be unchanged. It needs Kubernetes 1.32 or later, where bound tokens carry the
+node name, and refuses a token that does not.
+
 **Must be set on the init container specifically, not the long-running
 `credential-refresh` container** — env vars don't propagate across
 containers in the same pod, and only the init container runs
@@ -451,7 +773,56 @@ into the conflist that per-pod CNI invocations read.
 is actually present in the mesh, *before* any tenant pod that needs
 egress is scheduled — `internal/plumbing/srv6.EgressDefaultRouteAdd`
 (called from a pod's own CNI ADD) fails outright if none of the
-configured shard SIDs are yet resolvable.
+configured shard SIDs are yet resolvable and none is the node's own shard.
+
+## Dedicated egress rules
+
+Each shard programs the `EgressExitRule` resources that select it. A rule names a workload by namespace, VPC and `VPCAttachment`. The shard resolves it to the attachment's current private block, its VPC Argument and the source SID of the attachment's node, writes the rule's entries as one unit and reports what it did on the rule. The loop runs when a rule, an attachment, an advertisement, a router or the shard itself changes; it has no polling loop. Rules, attachments, advertisements and routers are read through the manager's informers, so the role grants `list` and `watch` on `egressexitrules` and `vpcattachments`, `patch` only on `egressexitrules/status`, and `create` and `patch` on `events` in the `events.k8s.io` group, which the event recorder uses. Each shard writes the rule's status with a server-side apply of only its own `status.shards` entry and the conditions it derives, under a field manager named for the shard, so shards writing one rule never conflict. Any live shard removes the entries of shards that no longer exist.
+
+A rule is applied when all of the following hold, and its per-shard entry in `status.shards` says which one fails when it is not applied.
+
+- The shard's `EgressShard` labels match the rule's `shardSelector`. A shard that stops matching removes the rule's entries and its own status entry.
+- The attachment exists, names the VPC the rule names (`AttachmentInVPC`), and has a block, a VRF identifier and a router (`WorkloadResolved`).
+- The source check is enforced, not just possible. The attachment's advertisement carries `galactic.datum.net/source-check-eligible: "enforced"`; `galactic-cni` writes that value only after the attachment's row is set to `enforce`, and `"true"` (eligible, not enforced) otherwise. The value shares the eligible annotation on purpose: an older `galactic-cni` started by a rollback writes `"true"` over it on its first pass, so the mark cannot outlive the version that keeps it true. The exit block is shared by every attachment of the VPC on the node, so every other attachment of that VPC on that node must read enforced too, and `galactic-cni` enforces all of them while any rule names the VPC, whether or not the rule's own attachment still exists. The other attachments are found through the `BGPAdvertisement`s of the same VRF on the same router, which are the attachments on this node; a self-managed guest attached here has one like any other. An attachment with no advertisement there, whether still pending, stopped or placed on another node, is not on the node and does not affect the rule; the pass after its advertisement appears judges it. A new attachment of the VPC on the node, as a scale-up or rolling update adds next to a working rule, is marked by the plugin before anyone sees it: `galactic-bgp` writes its source-check row with the enforce flag, then attaches the egress program, and only then publishes its advertisement already carrying the enforced value, so the rule and the sessions it carries stay applied with no wait. A peer marked anything but enforced, `false` or `true` without enforced, refuses the rule at once. A peer whose advertisement has no mark at all can only come from a `galactic-bgp` that predates this ordering, or from one that could not write the row (it logs a warning, and `galactic_usid_tenant_src_late_rows_total` counts it). It refuses the rule at once, like any other peer that is not enforced, and the rule drops its entries, with the sessions they carry, until the peer is marked. There is no grace for it, so roll `galactic-cni` out to every node that can hold a dedicated address before the shard that enforces this. The rule is refused with `SourceCheckNotEnforced` and a warning event, naming the attachments that are not enforced. No annotation at all on the rule's own attachment means not examined yet and is a refusal, except that a rule already holding entries keeps them for the rebind grace, since a recreated attachment's advertisement has none until `galactic-cni` adds them. An explicit `false`, or `"true"` without enforced, is refused at once. The peer check runs on every pass, the rebind grace included: the grace covers a missing or recreated holder, never an unenforced neighbour, whose presence drops the entries at once.
+- No older rule holds an overlapping IPv4 or IPv6 prefix, in any VPC. Age is the creation time, then the namespace and name, so every shard picks the same winner. The newer rule reports `Conflicting` and programs nothing.
+- The shard serves every family the rule uses, that is, it has a masquerade address for it (`FamilyNotServed`). The condition `PlacementPinned` is false while a selecting shard cannot serve a family; such a shard holds none of the rule's entries, so a workload placed on it gets ordinary shared egress for that family. A node places a workload only on its own shard, and that shard must also hold the rule: `Applied` true, or counts of entries it still serves, which a shard whose update was refused keeps reporting. `RulesSynced` is not part of that test.
+- The table accepts the write. A refusal because the budgets of all rules would pass the session table is reported as `BudgetExceeded`, an address another rule still drains as `AddressInUse`, a prefix over a node address as `PrefixCoversNodeAddress`, and any other failure as `WriteFailed`. Each emits one warning event per rule and reason, not one per retry. A failed write keeps the previous entries and is retried with a backoff.
+
+Each workload block is written twice, with the shard's own tenant argument for packets that arrive over the fabric and with the VPC's Argument for packets that arrive on a pair's NAT end, both under the same `encap_src`. A suspended prefix is written as an entry of the rule that carries the suspended flag, nested in the wider live prefix, so a flow that selects it is refused. The table releases the sessions of a suspended address and keeps the suspended entry through its parent prefix's drain. A prefix that covers an address configured on the node, or one of the shard's own masquerade addresses, is refused by the table; the rule is then reported as not applied with `PrefixCoversNodeAddress` and a warning event, and nothing of it is programmed until the prefix no longer covers such an address.
+
+Changes are applied without a gap. In one pass, every removal runs first (rules that no longer apply), then the writes, those that only release addresses before those that take more, so a rule edited to take an address a newer, now conflicting rule held gets it in the same pass. New entries are written before stale ones go. A prefix removed from the allow-list is marked draining for `GALACTIC_NAT_EXIT_DRAIN_LIMIT` and deleted at that deadline. A rule that no longer applies and a deleted rule are removed at once. When a workload is replaced and its attachment is missing for a moment, the rule keeps its entries for two minutes (`RebindGrace` in its status) and rebinds to the new block when the attachment returns, with the exit addresses unchanged. After the grace the entries are removed.
+
+Each shard reports `RulesSynced` on its `EgressShard`: `False` until its first pass has processed every rule, and `True` after. It never changes `Ready`, so a shard that is still syncing keeps serving shared egress.
+
+Each prefix applied, drained, removed or suspended emits an event on the rule, `ExitAddressApplied`, `ExitAddressDraining`, `ExitAddressRemoved` or `ExitAddressSuspended`, with the tenant, the rule and the prefixes in its message. One event lists every prefix of a change. The recorder folds events of one object, reason and action into a series that keeps only the first note, so the action carries a short digest of the whole sorted prefix list (`Applied-1a2b3c4d`) and every different change is its own event. A note is cut at the API limit of 1024 bytes at a whole prefix and ends with a count of the rest; the log has the full list and the digest.
+
+While the workload is not resolved, the rebind grace keeps the previous entries. The removals and suspensions of the rule's spec are still applied to them; prefixes added to the spec wait for the workload. A refused update, for the budget or a node address, keeps the previous entries, and what tightens the rule is still written to them: prefixes the spec removed drain and suspensions of the same generation are flagged. Node addresses added later inside a programmed prefix are noticed on the next write of the rule, not when they appear.
+
+The shard has five timers, each for something no event reports: the retry backoff after a failed pass (one second doubling to one minute, one pending retry at a time), the rebind grace deadline, the drain deadline of a removed prefix (read from the clock after the table write, and tried again a few times if the table is not yet ready to reap), a 30 second sweep that calls `ExitTables.ReapSessions`, and a 250 millisecond debounce that folds a burst of events into one pass. When the process restarts over maps that outlived it, the first pass adopts each held rule by the prefixes it holds and removes the rest.
+
+### Turning dedicated egress off on a shard
+
+`spec.disableDedicatedEgress` is the feature's gate and its rollback path. It defaults to false, so a shard serves dedicated egress until an operator sets it. It is read from the `EgressShard`, which every pass already watches, so changing it needs no restart and no polling.
+
+```sh
+kubectl patch egressshard <name> -n galactic-system --type=merge -p '{"spec":{"disableDedicatedEgress":true}}'
+```
+
+While it is true, the shard:
+
+- deletes its exit `BGPAdvertisement`s in the first step of the pass, so the routes are withdrawn at once and do not age out of their lease;
+- removes every rule's entries from the exit tables at once, the removal a rule gets when it stops selecting the shard. Dedicated lookups then match nothing and the workload's flows leave from the shared address;
+- releases its entry in every rule's `status.shards`, so it is no longer a holder of the rule, and is left out of the shards a rule waits on for `Applied`;
+- is no candidate for a ruled workload. Nodes read the same field, so they release the workload and send it from the shared address; and
+- keeps serving shared egress, and `Ready` and `RulesSynced` do not change.
+
+Open dedicated sessions are cut, not drained. The table cannot drain a rule down to nothing, and the workload's blocks go at once under any drain, so the flows change source address immediately and the peers reset them; a drain would only claim replies to sessions that no longer exist. The bounded drain, `GALACTIC_NAT_EXIT_DRAIN_LIMIT`, still applies to a prefix removed from a rule. A drain does not hold a ruled workload, so no step avoids the reset. Each removed rule raises an `ExitAddressRemoved` event.
+
+Before you set or clear the gate on any shard, check that the `DedicatedEgress` condition is present on every `EgressShard`. The gate is safe only once every shard runs this version: nodes honour the field at once, while an older shard ignores it, keeps its entries and preferred route, and receives the replies of flows that have already moved, on a shard with no sessions for them. This matters most during a rollback.
+
+Setting the field back to false writes the entries again and the advertisements follow, with no restart. Workloads return to the local shard as soon as it reports the rule `Applied`, which cuts their sessions a second time, so a roll-forward needs the same care as the rollback. When every shard that selects a rule has the gate off, the rule reports `Applied` False with reason `DisabledByGate`, so it reads as turned off and not as never evaluated. A shard restarted while the gate is off removes the entries it adopts from the maps on its first pass.
+
+The gate is reported by the `DedicatedEgress` condition on the `EgressShard` (`True` with reason `Enabled`, or `False` with reason `DisabledByGate`) and by `galactic_nat_dedicated_egress_enabled` (1 while on, 0 while off). The condition never changes `Ready`.
 
 ## Session table
 
@@ -578,6 +949,14 @@ knowing before you rely on this component in production:
   bucket also suppresses replies to every other peer hashed to that CPU
   until it refills. `icmp_rate_limited` counts each refusal; a per-peer or
   global limiter is the follow-up if that counter shows either problem.
+- **Translated ICMP errors have their own per-VM limit.** An error the shard
+  translates and passes on, in either direction and over IPv6 or IPv4, comes out
+  of a token bucket of 100 errors a second with a burst of 50, one bucket per
+  VM (tenant address and node) and direction, and one copy per CPU, compile-time
+  constants in `nat.c`. One VM that reaches its limit loses only its own
+  errors, and ordinary Path MTU discovery stays far below it. The buckets live
+  in an LRU map, so idle VMs make room for active ones.
+  `icmp_xlate_rate_limited` counts each refusal.
 - **A shard's identity is entirely operator-chosen.** Nothing in this repo
   allocates `spec.shardSID` or the masquerade addresses. A SID colliding
   with a `BGPRouter`'s Block and Node-ID is refused (see the "Node-ID

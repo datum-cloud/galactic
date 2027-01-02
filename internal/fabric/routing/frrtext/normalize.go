@@ -4,7 +4,8 @@
 // Package frrtext compares FRR configurations by meaning rather than by
 // text. It splits a configuration into the contexts FRR's own reload tool
 // works with (a top-level line, a router bgp block, each address family and
-// BMP target inside it, each route-map entry) and ignores what FRR ignores:
+// BMP target inside it, each route-map entry, the bfd block and each profile
+// inside it) and ignores what FRR ignores:
 // comments (lines starting with ! or #), blank lines, indentation, the order of contexts and of lines
 // within one, and leading zeros or host bits in prefixes.
 //
@@ -13,7 +14,9 @@
 // entries are numbered 5, 10, 15, ...; set community values are sorted;
 // `log syslog debugging` reads as `log syslog`; `ip forwarding`,
 // `ipv6 forwarding`, `bgp ebgp-requires-policy`, enabling `send-community`
-// lines and the `frr version` banner are dropped. The Docker-backed parity test checks those rules
+// lines, BFD profile lines holding bfdd's defaults and the `frr version`
+// banner are dropped; `neighbor X bfd profile NAME` implies the bare
+// `neighbor X bfd` FRR displays beside it. The Docker-backed parity test checks those rules
 // against the real build.
 //
 // It is the fast, Docker-free half of the parity check, not a replacement
@@ -26,6 +29,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+)
+
+// Keywords matched in more than one place.
+const (
+	kwBFD      = "bfd"
+	kwNeighbor = "neighbor"
 )
 
 // Config is a normalized configuration: each context's key mapped to the
@@ -60,7 +69,7 @@ func Normalize(text string) Config {
 			stack = nil
 		}
 		if len(stack) == 0 && !indented {
-			if strings.HasPrefix(line, "router bgp ") || strings.HasPrefix(line, "route-map ") {
+			if strings.HasPrefix(line, "router bgp ") || strings.HasPrefix(line, "route-map ") || line == kwBFD {
 				stack = []string{line}
 			}
 			cfg.add(line, "")
@@ -72,6 +81,11 @@ func Normalize(text string) Config {
 			cfg.add(stack[1], "")
 			continue
 		}
+		if len(stack) >= 1 && stack[0] == kwBFD && strings.HasPrefix(line, "profile ") {
+			stack = []string{stack[0], stack[0] + " / " + line}
+			cfg.add(stack[1], "")
+			continue
+		}
 		if len(stack) == 0 {
 			// An indented line outside any context: keep it visible.
 			cfg.add(line, "")
@@ -79,7 +93,23 @@ func Normalize(text string) Config {
 		}
 		cfg.add(stack[len(stack)-1], line)
 	}
+	impliedBFD(cfg)
 	return cfg
+}
+
+// impliedBFD adds the bare `neighbor X bfd` line FRR displays beside every
+// `neighbor X bfd profile NAME`, once.
+func impliedBFD(cfg Config) {
+	for ctx, lines := range cfg {
+		if !strings.HasPrefix(ctx, "router bgp ") || strings.Contains(ctx, " / ") {
+			continue
+		}
+		for l := range lines {
+			if f := strings.Fields(l); len(f) == 5 && f[0] == kwNeighbor && f[2] == kwBFD && f[3] == "profile" {
+				lines[kwNeighbor+" "+f[1]+" "+kwBFD] = 1
+			}
+		}
+	}
 }
 
 func (c Config) add(context, line string) {
@@ -146,7 +176,7 @@ func canonicalLine(raw string) string {
 		// The default level, which FRR leaves out.
 		return "log syslog"
 	}
-	if len(f) > 3 && f[0] == "neighbor" && f[2] == "description" {
+	if len(f) > 3 && f[0] == kwNeighbor && f[2] == "description" {
 		return strings.Join(f[:3], " ") + " " + strings.TrimSpace(strings.SplitN(trimmed, " description ", 2)[1])
 	}
 	for i, tok := range f {
@@ -178,7 +208,14 @@ func hidden(line string) bool {
 	case line == "bgp ebgp-requires-policy":
 		// On by default in the traditional profile.
 		return true
-	case len(f) >= 3 && len(f) <= 4 && f[0] == "neighbor" && f[2] == "send-community":
+	case line == "maximum-paths 64":
+		// The pinned build's multipath limit, which is also its default.
+		return true
+	case len(f) >= 3 && len(f) <= 4 && f[0] == kwNeighbor && f[2] == "send-community":
+		return true
+	case line == "detect-multiplier 3", line == "receive-interval 300", line == "transmit-interval 300":
+		// bfdd's profile defaults; these keywords appear only in a BFD
+		// profile.
 		return true
 	}
 	return false

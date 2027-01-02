@@ -1,0 +1,64 @@
+# Every galactic-cni pod shares one ServiceAccount, and RBAC cannot scope its
+# egressshards/status patch to the shard on the node a pod runs on, nor to one
+# condition. This policy does both: the pod may write only the status of the
+# EgressShard that targets the Node its token is bound to, and may change only
+# that shard's NodeClassesServed condition. Every other status field and every
+# other condition must be as they were, so a node cannot rewrite a shard's
+# SID, addresses, Ready or Programmed. Bound service account tokens carry the
+# pod's Node in the request's user extras (Kubernetes 1.32 or later); a token
+# without it is refused.
+#
+# The status fields are listed by name because CEL cannot compare a typed
+# object except field by field. TestCNIStatusPolicyListsEveryShardStatusField
+# fails when EgressShardStatus gains a field this policy does not list. The
+# ServiceAccount is in galactic-system, which this file fixes: kustomize does
+# not rewrite names inside expressions.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-cni-shard-status
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [egressshards/status]
+  matchConditions:
+    - name: galactic-cni
+      expression: request.userInfo.username == 'system:serviceaccount:galactic-system:galactic-cni'
+  variables:
+    - name: nodes
+      expression: request.userInfo.extra[?'authentication.kubernetes.io/node-name'].orValue([])
+    - name: others
+      expression: object.?status.conditions.orValue([]).filter(c, c.type != 'NodeClassesServed')
+    - name: othersBefore
+      expression: oldObject.?status.conditions.orValue([]).filter(c, c.type != 'NodeClassesServed')
+  validations:
+    - expression: >-
+        object.spec.targetRef.kind == 'Node' && variables.nodes == [object.spec.targetRef.name]
+      message: a galactic-cni pod may write only the status of the EgressShard that targets its own Node
+    - expression: >-
+        variables.others.size() == variables.othersBefore.size() &&
+        variables.others.all(c, variables.othersBefore.exists(o, o == c))
+      message: galactic-cni may change only the NodeClassesServed condition of a shard
+    - expression: >-
+        object.?status.observedGeneration.orValue(0) == oldObject.?status.observedGeneration.orValue(0) &&
+        object.?status.shardSID.orValue('') == oldObject.?status.shardSID.orValue('') &&
+        object.?status.shardAddressIPv6.orValue('') == oldObject.?status.shardAddressIPv6.orValue('') &&
+        object.?status.shardAddressIPv4.orValue('') == oldObject.?status.shardAddressIPv4.orValue('') &&
+        object.?status.nat64Prefix.orValue('') == oldObject.?status.nat64Prefix.orValue('') &&
+        object.?status.translatesWellKnownPrefix.orValue(false) == oldObject.?status.translatesWellKnownPrefix.orValue(false) &&
+        object.?status.activeSince.orValue('') == oldObject.?status.activeSince.orValue('') &&
+        object.?status.drainStartTime.orValue('') == oldObject.?status.drainStartTime.orValue('') &&
+        object.?status.drainHold.orValue('') == oldObject.?status.drainHold.orValue('')
+      message: galactic-cni may not change a shard's status outside its NodeClassesServed condition
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-cni-shard-status
+spec:
+  policyName: galactic-cni-shard-status
+  validationActions: [Deny]

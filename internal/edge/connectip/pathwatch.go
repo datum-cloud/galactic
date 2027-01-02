@@ -72,13 +72,15 @@ var errPathMTU = errors.New("path toward the client does not carry the minimum i
 
 // pathWatch is the qlog trace the server installs on each QUIC connection.
 // It records which 1-RTT packets carried floor-sized datagrams, then reads
-// from each ACK frame whether they arrived. It forwards
-// every event to the trace of a configured Tracer, if there is one.
+// from each ACK frame whether they arrived. It also records when the client was
+// last heard from. It forwards every event to the trace of a configured Tracer,
+// if there is one.
 type pathWatch struct {
 	inner     qlogwriter.Trace
 	innerRec  qlogwriter.Recorder
 	producers atomic.Int32
 	log       *slog.Logger
+	heard     lastHeard
 
 	mu   sync.Mutex
 	conn *quic.Conn
@@ -168,6 +170,7 @@ func (w *pathWatch) RecordEvent(ev qlogwriter.Event) {
 	case qlog.PacketSent:
 		w.onSent(e)
 	case qlog.PacketReceived:
+		w.heard.mark()
 		w.onReceived(e)
 	case qlog.PTOCountUpdated:
 		w.onPTO(e.PTOCount)

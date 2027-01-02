@@ -50,7 +50,9 @@ func scrape(t *testing.T) (map[string]float64, float64) {
 			t.Fatal(err)
 		}
 		if len(pb.GetLabel()) == 0 {
-			held = pb.GetGauge().GetValue()
+			if m.Desc() == leaseHeldDesc {
+				held = pb.GetGauge().GetValue()
+			}
 			continue
 		}
 		states[pb.GetLabel()[0].GetValue()] = pb.GetGauge().GetValue()
@@ -84,6 +86,18 @@ func TestTelemetryAdmissionOutcomes(t *testing.T) {
 			wantErr: connectip.ErrReleasePending, setup: func(h *harness) {
 				h.authorize = func(context.Context) error {
 					return &connectip.RetryAfterError{Err: connectip.ErrReleasePending, After: 7 * time.Second}
+				}
+			}},
+		{name: "at a session limit", credential: credA1, outcome: admitLimited,
+			wantErr: connectip.ErrLimited, setup: func(h *harness) {
+				h.authorize = func(context.Context) error {
+					return &connectip.RetryAfterError{Err: connectip.ErrLimited, After: 30 * time.Second}
+				}
+			}},
+		{name: "token in use", credential: credA1, outcome: admitTokenInUse,
+			wantErr: connectip.ErrTokenInUse, setup: func(h *harness) {
+				h.authorize = func(context.Context) error {
+					return &connectip.RetryAfterError{Err: connectip.ErrTokenInUse, After: 5 * time.Second}
 				}
 			}},
 		{name: "no instance lease", credential: credA1, outcome: admitNoLease, wantErr: ErrUnavailable,

@@ -87,6 +87,11 @@ type Config struct {
 	// Prepare bounds how long a request waits for its attachment to be
 	// programmed and its route accepted. Zero means 30 seconds.
 	Prepare time.Duration
+	// Hold bounds how long a request's first packets wait for its route to be
+	// published. They are forwarded then all the same, as when the node's
+	// router is down. Zero means 1 second: a TCP client sends its first packet
+	// again after that.
+	Hold time.Duration
 	// Idle is how long an attachment with no request is kept before it is
 	// deleted. Zero means 30 seconds.
 	Idle time.Duration
@@ -96,7 +101,8 @@ type Config struct {
 	// RetireGrace is how long a grant is kept after its connector's last
 	// request on this pod ends, so a client that reconnects within it
 	// renews the grant in place. When it passes, the grant is retired. Zero
-	// means DefaultRetireGrace; negative retires at once.
+	// means DefaultRetireGrace; negative retires at once. A grant with
+	// SingleRequest set is always retired at once.
 	RetireGrace time.Duration
 	// LeaseChanged, when set, runs when the instance gains, loses or
 	// changes its lease, which is when Ready changes.
@@ -172,6 +178,8 @@ type Adapter struct {
 	// object of this pod.
 	events wake.Broadcast
 	checks *wake.Trigger
+	// finishes wakes the finish loop.
+	finishes *wake.Trigger
 	// watches is the set of watches Run started, or nil before it.
 	watches atomic.Pointer[wake.Set]
 }
@@ -203,6 +211,9 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Prepare == 0 {
 		cfg.Prepare = 30 * time.Second
 	}
+	if cfg.Hold == 0 {
+		cfg.Hold = time.Second
+	}
 	if cfg.Idle == 0 {
 		cfg.Idle = 30 * time.Second
 	}
@@ -221,14 +232,15 @@ func New(cfg Config) (*Adapter, error) {
 		sessions: map[uint64]*session{}, pending: map[string]bool{}, deferred: map[string]Grant{},
 		revokedAt: map[string]uint64{}, retiredAt: map[string]time.Time{}, graced: map[string]*graceTimer{},
 		after:  func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop },
-		checks: wake.NewTrigger(),
+		checks: wake.NewTrigger(), finishes: wake.NewTrigger(),
 	}
 	a.stop, a.cancelStop = context.WithCancel(context.Background())
 	return a, nil
 }
 
-// Start registers the pod's EdgeInstance and adopts the attachments an
-// earlier process of the same pod left behind. An adopted attachment is
+// Start registers the pod's EdgeInstance and adopts what an earlier process
+// of the same pod left behind: its attachments, and the routes of its
+// workload sessions, which the finish loop deletes. An adopted attachment is
 // idle: it is served again when a request names its service, and deleted
 // otherwise. Start restores no forwarding permission: every route is
 // claimed again under the lease this process acquires.
@@ -271,6 +283,9 @@ func (a *Adapter) Start(ctx context.Context) error {
 		}
 		a.log.Info("adopted attachment", "attachment", att.Name)
 	}
+	if err := a.adoptRoutes(ctx); err != nil {
+		return err
+	}
 	a.log.Info("instance registered", "instanceName", inst.Name)
 	track(a)
 	return nil
@@ -297,7 +312,10 @@ func (a *Adapter) Run(ctx context.Context) error {
 		renewErr <- err
 	}()
 	set := wake.NewSet(watcher, a.wakeAll, a.watchList()...)
-	set.Changed = a.wakeAll
+	set.Changed = func() {
+		a.wakeAll()
+		a.watchesChanged()
+	}
 	a.watches.Store(set)
 	set.Start(ctx)
 	checked := make(chan struct{})
@@ -315,8 +333,14 @@ func (a *Adapter) Run(ctx context.Context) error {
 				return err
 			}}).Run(ctx)
 	}()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		(&wake.Loop{Trigger: a.finishes, Deadline: a.nextFinish, Pass: a.finishPass}).Run(ctx)
+	}()
 	<-ctx.Done()
 	<-checked
+	<-finished
 	return <-renewErr
 }
 
@@ -351,6 +375,8 @@ func (a *Adapter) watchList() []*wake.Watch {
 				if !ok {
 					return false
 				}
+				// This only schedules a read: the finish loop decides by that.
+				a.routeChanged(rt.Name)
 				if rt.Spec.Claim != nil && rt.Spec.Claim.HolderPodUID == a.cfg.Pod.UID {
 					return true
 				}
@@ -456,6 +482,7 @@ func (a *Adapter) setLease(l *claim.Lease) {
 		a.deadline.Store(int64(l.Deadline))
 	}
 	a.lease.Store(l)
+	a.finishes.Fire()
 	changed := previous == nil || l == nil || previous.Key != l.Key || previous.Holder != l.Holder ||
 		previous.Epoch != l.Epoch || previous.Incarnation != l.Incarnation
 	if changed && a.listener != nil && a.listener.cfg.Invalidate != nil {
@@ -531,25 +558,19 @@ func (a *Adapter) Admit(ctx context.Context, credential, vpc string) (connectip.
 }
 
 // admit is Admit, returning the outcome it is counted under.
-func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.Lease, string, error) {
+func (a *Adapter) admit(ctx context.Context, credential, vpc string) (_ connectip.Lease, _ string, err error) {
 	a.mu.Lock()
 	began := a.revokeSeq
 	a.mu.Unlock()
 	actx, stopAuthorize := context.WithTimeout(ctx, a.cfg.AuthorizeTimeout)
 	g, err := a.cfg.Authorizer.Authorize(actx, credential, vpc)
 	stopAuthorize()
+	defer a.release(&g, err == nil, &err)
 	if err == nil && !SameEndpoint(connectip.EndpointFromContext(ctx), g.EndpointRef) {
 		return nil, admitForbidden, connectip.ErrForbidden
 	}
-	switch {
-	case errors.Is(err, connectip.ErrUnauthenticated):
-		return nil, admitUnauthenticated, err
-	case errors.Is(err, connectip.ErrForbidden):
-		return nil, admitForbidden, err
-	case errors.Is(err, connectip.ErrReleasePending):
-		return nil, admitReleasePending, err
-	case err != nil:
-		return nil, admitAuthorizerFailed, err
+	if err != nil {
+		return nil, refusedOutcome(err), err
 	}
 	if err := g.validate(vpc, a.cfg.Now()); err != nil {
 		return nil, admitInvalidGrant, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
@@ -600,6 +621,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	if err != nil {
 		err = preparationFailed(caller, ctx, err)
 		observePreparation(prepStart, err)
+		a.abandon(&g, nil)
 		if errors.Is(caller.Err(), context.Canceled) {
 			return nil, admitCancelled, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 		}
@@ -611,7 +633,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	}
 	observePreparation(prepStart, err)
 	if err != nil {
-		a.releaseAttachment(att)
+		a.abandon(&g, att)
 		outcome := admitRouteFailed
 		switch {
 		case errors.Is(caller.Err(), context.Canceled):
@@ -632,7 +654,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		rctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 		defer cancel()
 		a.releaseRoute(rctx, rt)
-		a.releaseAttachment(att)
+		a.abandon(&g, att)
 		outcome := admitPathMTU
 		switch {
 		case errors.Is(err, connectip.ErrProbeLimited):
@@ -649,14 +671,81 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		rctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 		defer cancel()
 		a.releaseRoute(rctx, rt)
-		a.releaseAttachment(att)
+		a.abandon(&g, att)
 		return nil, admitReplaceFailed, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 	}
 	l, err := a.newSession(&g, att, rt, began, connectip.ClientIDFromContext(ctx))
 	if err != nil {
+		a.abandon(&g, nil)
 		return nil, admitChanged, err
 	}
 	return l, admitAdmitted, nil
+}
+
+// refusedOutcome returns the outcome a request is counted under when Authorize
+// refuses it with err.
+func refusedOutcome(err error) string {
+	switch {
+	case errors.Is(err, connectip.ErrUnauthenticated):
+		return admitUnauthenticated
+	case errors.Is(err, connectip.ErrForbidden):
+		return admitForbidden
+	case errors.Is(err, connectip.ErrReleasePending):
+		return admitReleasePending
+	case errors.Is(err, connectip.ErrLimited):
+		return admitLimited
+	case errors.Is(err, connectip.ErrTokenInUse):
+		return admitTokenInUse
+	}
+	return admitAuthorizerFailed
+}
+
+// abandon ends an admission that failed after Authorize issued g: it drops
+// the request's reference to att, if any, retires g, and deletes g's
+// attachment when this admission created it and nothing else uses it. Without it the authorization would
+// live until its validUntil and the attachment until Config.Idle, and the
+// authority answers every new Authorize of the connector as pending release
+// until they are gone, so a client that retries is refused for that long.
+// An authorization an open request of the connector still holds is kept:
+// retireEnded leaves it, and its attachment still has a reference.
+func (a *Adapter) abandon(g *Grant, att *attachment) {
+	if att != nil {
+		a.releaseAttachment(att)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	// The connector's reservation is still held, so this defers the
+	// retirement to admissionDone, which runs as admit returns.
+	a.retireEnded(ctx, *g)
+	a.deleteUnused(ctx, g.Service.UID)
+}
+
+// deleteUnused closes and deletes the attachment of service uid when an
+// admission created it, no request has been admitted on it and none holds or
+// prepares it, without waiting for Config.Idle. A warm attachment is left to
+// checkAttachment, as is one whose lock another call holds. When the path
+// probe fails after the route was accepted, a retry gets a new attachment and
+// pays the takeover wait unless the old gate's closure is already confirmed;
+// that is rare, and keeping the attachment would hold the authority's
+// release.
+func (a *Adapter) deleteUnused(ctx context.Context, uid string) {
+	a.mu.Lock()
+	e := a.attachments[uid]
+	a.mu.Unlock()
+	if e == nil || !e.prep.tryLock() {
+		return
+	}
+	defer e.prep.unlock()
+	a.mu.Lock()
+	keep := e.refs > 0 || !e.fresh
+	a.mu.Unlock()
+	if keep {
+		return
+	}
+	a.closeAttachment(e, reasonAbandoned)
+	if err := a.deleteAttachment(ctx, e); err != nil {
+		a.log.Warn("could not delete abandoned attachment", "attachment", e.name, "error", err)
+	}
 }
 
 // Causes of a failed preparation that preparationFailed adds.
@@ -707,6 +796,10 @@ func (a *Adapter) withCause(outcome string, err error) error {
 		return connectip.WithCause(err, "access not granted", 0)
 	case admitReleasePending:
 		return connectip.WithCause(err, "previous session still being released", retrySoon)
+	case admitLimited:
+		return connectip.WithCause(err, "session limit reached", retrySoon)
+	case admitTokenInUse:
+		return connectip.WithCause(err, "another session holds the token", retrySoon)
 	case admitAuthorizerFailed:
 		return connectip.WithCause(err, "authority unavailable", retrySoon)
 	case admitInvalidGrant:
@@ -880,7 +973,9 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 	errs = append(errs, a.retireErrs...)
 	routes := make([]*route, 0, len(a.routes))
 	for _, r := range a.routes {
-		routes = append(routes, r)
+		if !r.released {
+			routes = append(routes, r)
+		}
 	}
 	atts := make([]*attachment, 0, len(a.attachments))
 	for _, e := range a.attachments {
@@ -973,9 +1068,10 @@ type graceTimer struct {
 // retireAfterGrace retires g, the grant of a request that ended, once
 // RetireGrace passes without a request of its connector taking it over. An
 // open request holding g retires it as it ends, so nothing is scheduled
-// then. Without a grace, or during shutdown, it retires at once.
+// then. Without a grace, during shutdown, or when no later request can take g
+// over, it retires at once.
 func (a *Adapter) retireAfterGrace(ctx context.Context, g Grant) {
-	if a.cfg.RetireGrace < 0 || a.retiring.Load() {
+	if a.cfg.RetireGrace < 0 || g.SingleRequest || a.retiring.Load() {
 		a.retireEnded(ctx, g)
 		return
 	}
@@ -1116,6 +1212,22 @@ func (a *Adapter) markRetiredLocked(g Grant) {
 		}
 	}
 	a.retiredAt[retireKey(g)] = now
+}
+
+// release runs as admit returns. When Authorize issued *g (issued) and admit
+// then refused the request (*err), it tells an Authorizer that implements
+// Releaser that g was never admitted. A failure is logged: g's deadline
+// still bounds it.
+func (a *Adapter) release(g *Grant, issued bool, err *error) {
+	r, ok := a.cfg.Authorizer.(Releaser)
+	if !ok || !issued || *err == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+	defer cancel()
+	if rerr := r.Release(ctx, *g); rerr != nil {
+		a.log.Warn("could not release a grant that was never admitted", "connector", g.Connector, "error", rerr)
+	}
 }
 
 // retire retires g, bounded by ctx and refreshTimeout. With ctx already

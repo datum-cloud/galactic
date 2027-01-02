@@ -92,7 +92,9 @@ Each relationship names its `transports` and `families` (`ipv4`, `ipv6`, the
 IP family a session runs over), an `updateSource` (`EndpointAddress`, the
 local record's address in the session's family, or `None`, for directly
 connected links where the route chooses), and session settings for each side
-it generates: a `peerProfileRef`, `transport` overrides and per-family
+it generates: a `peerProfileRef`, `transport` overrides (multihop TTL,
+advertisement interval, connect retry, [BFD
+profile](operations.md#bfd-on-fabric-sessions)) and per-family
 `familySettings` (import and export policy, next-hop mode, FRR local weight,
 prefix limits, allow-AS-in). A reflection relationship has separate
 `reflector` and `client` settings, and marks every family of a reflector's

@@ -20,6 +20,19 @@ const serviceAddressLabel = "galactic.datum.net/service-address"
 const serviceAddressNamespaceLabel = "galactic.datum.net/service-address-namespace"
 const serviceAddressUIDLabel = "galactic.datum.net/service-address-uid"
 
+// networkRuleLabel marks the VIP advertisements a NetworkGateway creates from a
+// NetworkService. It is the same label the gateway controller sets on them.
+const networkRuleLabel = "galactic.datum.net/network-rule"
+
+// PlatformOwnedAdvertisement reports whether the platform owns the addresses an
+// advertisement carries: it is anchored to a NetworkServiceAddress, which is
+// what the router's address fence guards, or it is a VIP a NetworkGateway
+// advertises for a NetworkService (labelled with the network rule). Nothing else
+// may advertise them.
+func PlatformOwnedAdvertisement(advertisement *api.BGPAdvertisement) bool {
+	return advertisement.Labels[serviceAddressLabel] != "" || advertisement.Labels[networkRuleLabel] != ""
+}
+
 // SetAPIReader selects authoritative reads for terminal allocation and advertisement authority.
 func (r *Reconciler) SetAPIReader(reader client.Reader) { r.apiReader = reader }
 

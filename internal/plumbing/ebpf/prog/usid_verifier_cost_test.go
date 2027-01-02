@@ -33,7 +33,26 @@ import (
 //
 // Kernel 7.0's verifier raised it from 24,000 to 28,000. With the same source
 // and clang 18, usid_ingress costs 21,840 on kernel 6.17 and 24,292 on 7.0.
-const verifierCostBudget = 28000
+//
+// Translating ICMP errors about VIP flows for their backends raised it from
+// 28,000 to 32,000. usid_ingress verifies two more global functions,
+// vip_icmp_ingress and vip_siit_icmp_ingress, once each: on the same CI
+// runner it went from 22,615 to 28,703 instructions, and usid_egress stayed
+// at 25,967.
+//
+// VLAN transport together with Galactic Worker's Local handoffs, measured
+// before the ICMP translation, cost usid_ingress 27,718 with VLAN transport
+// alone, 27,573 with the Worker handoffs alone, and 28,238 with both. Each
+// adds a fixed number of instructions rather than multiplying verifier
+// states.
+//
+// Answering a packet too big for its tenant interface with an ICMP error
+// raised it from 32,000 to 36,000. usid_ingress verifies one more global
+// function, send_too_big_inbound, once, and usid_egress calls
+// listener_icmp_error for any tenant's ICMPv6 error. On the same CI runner
+// usid_ingress went from 29,071 to 33,820 instructions and usid_egress from
+// 27,871 to 29,579.
+const verifierCostBudget = 36000
 
 var processedInsns = regexp.MustCompile(`processed (\d+) insns`)
 

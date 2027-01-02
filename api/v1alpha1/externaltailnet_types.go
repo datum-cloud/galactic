@@ -292,7 +292,8 @@ type ExternalTailnetStatus struct {
 	// +kubebuilder:validation:XValidation:rule="self >= oldSelf",message="nextPeerIndex never goes back"
 	NextPeerIndex int64 `json:"nextPeerIndex,omitempty"`
 
-	// PeerCount is how many tailnet peers a Translated link has mapped.
+	// PeerCount is how many tailnet peers a Translated link has mapped,
+	// leaving out peers deleted for a day's absence from every netmap.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	PeerCount int32 `json:"peerCount,omitempty"`

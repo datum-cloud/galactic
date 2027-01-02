@@ -18,6 +18,9 @@ var notServicePolicyMaps = map[string]string{
 	// checked against the producer set and identity tokens on every packet.
 	"service_flow_table":  "flow pins grant nothing",
 	"service_fib_scratch": "per-CPU scratch space",
+	// A fragment row holds only the ports a first fragment carried; every
+	// fragment is still authorized like an unfragmented packet.
+	"service_fragment_table": "fragment ports grant nothing",
 	// The router reads it before granting an edge link; no program reads it,
 	// so a row authorizes no packet.
 	"service_guard_prog_table": "guarded program IDs grant nothing",

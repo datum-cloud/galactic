@@ -1342,14 +1342,14 @@ func fragmentServicePacket(t *testing.T, family uint8, src, dst netip.Addr, srcP
 	t.Helper()
 	if family == egressRouteFamilyINET4 {
 		pkt := buildPlainV4PacketWithL4Ports(t, src, dst, srcPort, dstPort)
-		// MF is enough to make even a first fragment unsupported: later
-		// fragments cannot be tied to the transport authorization.
-		binary.BigEndian.PutUint16(pkt[ethHeaderLen+6:ethHeaderLen+8], 0x2000)
+		// A later fragment, at offset 72 with more to follow, whose first
+		// fragment was never seen, so its ports are unknown.
+		binary.BigEndian.PutUint16(pkt[ethHeaderLen+6:ethHeaderLen+8], 0x2000|72/8)
 		return pkt
 	}
 	pkt := buildPlainV6PacketWithL4Ports(t, src, dst, srcPort, dstPort)
 	const fragmentHeaderLen = 8
-	fragment := [fragmentHeaderLen]byte{6, 0, 0, 1, 0, 0, 0, 1}
+	fragment := [fragmentHeaderLen]byte{6, 0, 0, 72 | 1, 0, 0, 0, 1}
 	pkt[ethHeaderLen+6] = 44
 	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:ethHeaderLen+6], 20+fragmentHeaderLen)
 	result := make([]byte, 0, len(pkt)+fragmentHeaderLen)
@@ -1774,8 +1774,8 @@ func TestUsidServiceEgress_ServiceFragmentsFailClosed(t *testing.T) {
 			if !bytes.Equal(out, pkt) {
 				t.Errorf("fragment mutated before denial:\n in: % x\nout: % x", pkt, out)
 			}
-			if got := sumPerCPU(t, objs.DropReasons, 40); got != wantDrops {
-				t.Errorf("drop_reasons[service_route_denied] = %d, want %d", got, wantDrops)
+			if got := sumPerCPU(t, objs.DropReasons, DropReasonServiceRouteFragment); got != wantDrops {
+				t.Errorf("drop_reasons[service_route_fragment] = %d, want %d", got, wantDrops)
 			}
 		})
 	}

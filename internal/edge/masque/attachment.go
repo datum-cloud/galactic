@@ -40,6 +40,11 @@ type attachment struct {
 	refs int
 	// idleSince is when refs last fell to zero, on the lease clock.
 	idleSince time.Duration
+	// fresh is set when an admission created the object and cleared when a
+	// request is admitted on it. A failed admission deletes only a fresh
+	// attachment, never a warm one that a sibling connector or a
+	// reconnect would reuse.
+	fresh bool
 	// gen increments whenever the device is closed; a request serves only
 	// the generation it was admitted on.
 	gen uint64
@@ -149,6 +154,9 @@ func (a *Adapter) prepareOnce(ctx context.Context, e *attachment, g *Grant) (wai
 			}
 			return waiting{state: "attachment not created: " + err.Error(), retry: true}, nil
 		}
+		a.mu.Lock()
+		e.fresh = true
+		a.mu.Unlock()
 		a.log.Info("attachment requested", "attachment", created.Name, "serviceName", g.Service.Name)
 		return waiting{state: "attachment requested"}, nil
 	case err != nil:

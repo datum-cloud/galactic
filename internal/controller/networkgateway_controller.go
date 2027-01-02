@@ -32,11 +32,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/gateway"
+	"go.datum.net/galactic/internal/plumbing/srv6"
 )
 
 // GatewayEngine is the interface NetworkGatewayReconciler drives, satisfied by
@@ -120,8 +122,8 @@ type NetworkGatewayReconciler struct {
 
 	// BackendHealth leaves a backend its node reports Unhealthy out of a rule
 	// with a healthCheck (config.EnvGatewayBackendHealth), while every
-	// NetworkGateway in the namespace reports BackendHealthFiltering, which
-	// this node then reports too; see passHealthGate.
+	// NetworkGateway serving the rule reports BackendHealthFiltering, which
+	// this node then reports too; see passHealthGates.gate.
 	BackendHealth bool
 
 	// LocalDelivery reports whether this node's datapath delivers a flow
@@ -145,6 +147,20 @@ type NetworkGatewayReconciler struct {
 	// NetworkGateways it trusts. With Scope.ProjectServices on, a
 	// NetworkGateway outside Scope.GatewayNamespace is ignored.
 	Scope ServiceScope
+
+	// LocalHandoff, when set, hands the backends on this node to their TAPs
+	// through Galactic Worker's Local handoff instead of encapsulating
+	// toward them, and its state is published in status.localBackends.
+	LocalHandoff LocalHandoff
+
+	// PublicPath, when set, reports the VIP families the gateway's public
+	// path does not cover on this node. Each such family's advertisements
+	// are withdrawn (D44).
+	PublicPath func() PublicPathState
+
+	// LocalEvents, when set, re-queues this node's NetworkGateway whenever
+	// the Local handoff's readiness or the public path changes.
+	LocalEvents <-chan event.GenericEvent
 
 	// Owned guards outlive failed removals; confirmed revisions are process-local
 	// so a restarted writer fences every owned address before recovery.
@@ -457,8 +473,7 @@ func (r *NetworkGatewayReconciler) reconcileGateway(ctx context.Context, req ctr
 		}
 		r.drain.reset()
 		gwCopy := gw.DeepCopy()
-		gwCopy.Status.BackendHealthFiltering = r.BackendHealth
-		gwCopy.Status.LocalDelivery = r.reportsLocalDelivery()
+		r.stampStatus(gwCopy)
 		setGatewayCondition(gwCopy, metav1.Condition{
 			Type:    bgpv1alpha1.ConditionTypeReady,
 			Status:  metav1.ConditionFalse,
@@ -478,8 +493,7 @@ func (r *NetworkGatewayReconciler) reconcileGateway(ctx context.Context, req ctr
 			r.syncReturnPath(ctx, gw.Namespace),
 		)
 		gwCopy := gw.DeepCopy()
-		gwCopy.Status.BackendHealthFiltering = r.BackendHealth
-		gwCopy.Status.LocalDelivery = r.reportsLocalDelivery()
+		r.stampStatus(gwCopy)
 		gwCopy.Status.ObservedGeneration = gw.Generation
 		gwCopy.Status.Capabilities = nil
 		setGatewayCondition(gwCopy, metav1.Condition{
@@ -558,6 +572,7 @@ func (r *NetworkGatewayReconciler) reconcileServingGateway(ctx context.Context, 
 	if err := r.primeGroupedServing(ctx, addresses, desired, outcomes); err != nil {
 		return ctrl.Result{}, errors.Join(err, withdrawNodeAdvertisements(ctx, r.Client, gw.Namespace, r.NodeName))
 	}
+	r.syncLocalBackends(desired)
 	status, err := r.reconcileEngine(ctx, gw, desired)
 	if err != nil {
 		return ctrl.Result{}, errors.Join(fwdErr, err)
@@ -593,8 +608,7 @@ func (r *NetworkGatewayReconciler) reconcileServingGateway(ctx context.Context, 
 	advErr = errors.Join(advErr, addressErr)
 
 	gwCopy := gw.DeepCopy()
-	gwCopy.Status.BackendHealthFiltering = r.BackendHealth
-	gwCopy.Status.LocalDelivery = r.reportsLocalDelivery()
+	r.stampStatus(gwCopy)
 	gwCopy.Status.Capabilities = r.servingCapabilities(leaseSupport)
 	gwCopy.Status.ObservedGeneration = gw.Generation
 	ready := readyConditionFor(status, advErr)
@@ -693,8 +707,7 @@ func (r *NetworkGatewayReconciler) reconcileEngine(
 	status, err := r.Engine.Reconcile(ctx, desired)
 	if err != nil {
 		gwCopy := gw.DeepCopy()
-		gwCopy.Status.BackendHealthFiltering = r.BackendHealth
-		gwCopy.Status.LocalDelivery = r.reportsLocalDelivery()
+		r.stampStatus(gwCopy)
 		setGatewayCondition(gwCopy, metav1.Condition{
 			Type:    bgpv1alpha1.ConditionTypeReady,
 			Status:  metav1.ConditionFalse,
@@ -790,7 +803,9 @@ func (r *NetworkGatewayReconciler) passBindings(
 // advertisements for it, so a tenant rule that loses its acceptance stops
 // drawing traffic here. It reads the namespace's
 // generated bindings once, while IPv4VIPs or BackendHealth is on
-// (passBindings), and whether health applies (passHealthGate). It returns how
+// (passBindings), and whether health applies to each rule (passHealth). A
+// project rule only another gateway's VIP pool holds (heldByOtherGateway)
+// gets an unaccepted outcome, as nothing is loaded for it here. It returns how
 // long until a held rule's drain delay ends, or zero.
 func (r *NetworkGatewayReconciler) gatherRules(
 	ctx context.Context, namespace string, rules, allRules []bgpv1alpha1.NetworkService,
@@ -803,10 +818,15 @@ func (r *NetworkGatewayReconciler) gatherRules(
 	if err != nil {
 		return desired, nil, 0, err
 	}
-	health, err := r.passHealthGate(ctx, namespace)
-	if err != nil {
-		return desired, nil, 0, err
+	// The namespace's NetworkGateways matter only to the health gate and to
+	// project services' pools, so they are listed only when one is on.
+	gws := &bgpv1alpha1.NetworkGatewayList{}
+	if r.BackendHealth || r.Scope.ProjectServices {
+		if err := r.List(ctx, gws, client.InNamespace(namespace)); err != nil {
+			return desired, nil, 0, fmt.Errorf("list NetworkGateways in %s: %w", namespace, err)
+		}
 	}
+	health := r.passHealth(gws.Items)
 
 	// Every accepted, non-deleting rule gets an outcome, including one that
 	// failed to build: the engine drops it from the datapath, so the outcome
@@ -840,7 +860,7 @@ func (r *NetworkGatewayReconciler) gatherRules(
 			// tracker keeps it for ruleDrainDelay so the withdrawal can reach
 			// every peer before the datapath drops it.
 			o, draining, err := r.drainingOutcome(ctx, namespace, rule, byVPC[rule.Spec.VPCRef], listeners, sidIndex, owners,
-				bindings, health)
+				bindings, health.gate(r.Scope, rule))
 			if err != nil {
 				return desired, nil, 0, err
 			}
@@ -860,6 +880,13 @@ func (r *NetworkGatewayReconciler) gatherRules(
 		}
 		if ruleIsTenant(rule, namespace) {
 			if ok, vip := r.Scope.vipsInPool(rule); !ok {
+				if r.heldByOtherGateway(gws.Items, rule) {
+					// Another site's gateway owns this VIP pool and serves the
+					// rule. This node neither loads it nor reports on it, and
+					// withdraws whatever it advertised or wrote for it before.
+					outcomes = append(outcomes, ruleOutcome{rule: rule, unaccepted: true})
+					continue
+				}
 				err := fmt.Errorf("%w: %s", errVIPOutsidePool, vip)
 				outcomes = append(outcomes, ruleOutcome{rule: rule, buildErr: err, ipv4: ipv4Off})
 				continue
@@ -873,7 +900,7 @@ func (r *NetworkGatewayReconciler) gatherRules(
 		}
 
 		dr, unresolved, ipv4, rh, err := buildDesiredRule(rule, byVPC[rule.Spec.VPCRef], listeners, sidIndex, owners,
-			r.IPv4VIPs, bindings, health, namespace)
+			r.IPv4VIPs, bindings, health.gate(r.Scope, rule), namespace)
 		if err != nil {
 			logger.Error(err, "build desired rule; skipping", "networkRule", rule.Name)
 			outcomes = append(outcomes, ruleOutcome{rule: rule, buildErr: err, ipv4: ipv4})
@@ -966,9 +993,10 @@ type ruleOutcome struct {
 	// withdrawn. Nothing is advertised or written to its status.
 	draining bool
 
-	// unaccepted marks a rule that is not accepted: nothing is loaded for
-	// it, this node's advertisements for it are withdrawn, and nothing is
-	// written to its status.
+	// unaccepted marks a rule that is not accepted, or a project rule only
+	// another gateway's VIP pool holds: nothing is loaded for it, this
+	// node's advertisements for it are withdrawn, and this node's own
+	// conditions are removed from its status.
 	unaccepted bool
 }
 
@@ -1066,7 +1094,8 @@ func (r *NetworkGatewayReconciler) publishRuleOutcomes(
 		// The rule's IPv4 VIP is advertised only when this node loaded it over
 		// only its Bound backends, at least one (ipv4Loaded), and the rule
 		// loaded.
-		advertiseIPv4 := r.IPv4VIPs && o.ipv4 == ipv4Loaded
+		pp := r.publicPath()
+		advertiseIPv4 := r.advertisesIPv4(o, pp)
 		var publishErr error
 		var pending []string
 		switch {
@@ -1090,6 +1119,10 @@ func (r *NetworkGatewayReconciler) publishRuleOutcomes(
 
 		published := cond.Status == metav1.ConditionTrue && routerName != "" && publishErr == nil
 		adv := advertisedCondition(r.NodeName, cond.Status == metav1.ConditionTrue, routerName, publishErr, pending)
+		adv, aggErr := r.familyAdvertised(ctx, published, namespace, routerName, o.desired, pp, adv)
+		if aggErr != nil {
+			statusErrs = append(statusErrs, fmt.Errorf("networkRule %s: %w", o.rule.Name, aggErr))
+		}
 		ipv4 := ipv4ServedCondition(r.NodeName, o.rule, o.ipv4, cond.Status == metav1.ConditionTrue, published)
 		if err := r.setRuleConditions(ctx, o.rule, cond, adv, ipv4, departed); err != nil {
 			logger.Error(err, "update NetworkService conditions", "networkRule", o.rule.Name)
@@ -1216,7 +1249,7 @@ func (r *NetworkGatewayReconciler) uninstalledAdvertisements(
 	if advertiseIPv4 && len(v4) > 0 {
 		families = append(families, "v4")
 	}
-	if len(v6) > 0 {
+	if _, withdrawn := r.publicPath().withdrawn("v6"); len(v6) > 0 && !withdrawn {
 		families = append(families, "v6")
 	}
 	var pending []string
@@ -1528,14 +1561,17 @@ func clearNodeRuleConditions(ctx context.Context, c client.Client, scope Service
 	if err != nil {
 		return fmt.Errorf("list NetworkServices to clear node %s conditions: %w", node, err)
 	}
-	nodes, err := gatewayNodeNames(ctx, c, namespace)
-	if err != nil {
+	gws := &bgpv1alpha1.NetworkGatewayList{}
+	if err := c.List(ctx, gws, client.InNamespace(namespace)); err != nil {
 		return fmt.Errorf("list gateway nodes to clear node %s conditions: %w", node, err)
+	}
+	nodesFor := func(rule *bgpv1alpha1.NetworkService) ([]string, error) {
+		return scope.ruleNodeNames(gws.Items, rule), nil
 	}
 	var errs []error
 	for i := range rules {
 		key := client.ObjectKeyFromObject(&rules[i])
-		if err := clearNodeConditions(ctx, c, key, node, nodes); err != nil {
+		if err := clearNodeConditions(ctx, c, key, node, nodesFor); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -1544,23 +1580,28 @@ func clearNodeRuleConditions(ctx context.Context, c client.Client, scope Service
 
 // clearRuleNodeConditions removes node's Programmed, Advertised and IPv4Served
 // conditions from the rule known by key, which node no longer serves, and
-// recomputes its summary conditions over the gateway nodes serving it.
+// recomputes its summary conditions over the gateway nodes serving it
+// (ServiceScope.ruleGatewayNodeNames).
 func clearRuleNodeConditions(
 	ctx context.Context, c client.Client, scope ServiceScope, key client.ObjectKey, node string,
 ) error {
-	nodes, err := scope.servingGatewayNodeNames(ctx, c, key.Namespace)
-	if err != nil {
-		return fmt.Errorf("list gateway nodes to clear node %s conditions: %w", node, err)
-	}
-	return clearNodeConditions(ctx, c, key, node, nodes)
+	return clearNodeConditions(ctx, c, key, node, func(rule *bgpv1alpha1.NetworkService) ([]string, error) {
+		nodes, err := scope.ruleGatewayNodeNames(ctx, c, rule)
+		if err != nil {
+			return nil, fmt.Errorf("list gateway nodes to clear node %s conditions: %w", node, err)
+		}
+		return nodes, nil
+	})
 }
 
 // clearNodeConditions removes node's Programmed, Advertised and IPv4Served
 // conditions from the rule known by key and recomputes its summary conditions
-// over nodes in the same write. A write retries on conflict against a fresh
-// read, and a rule deleted mid-pass counts as cleared.
+// over the nodes nodesFor returns for it, in the same write. A write retries
+// on conflict against a fresh read, and a rule deleted mid-pass counts as
+// cleared.
 func clearNodeConditions(
-	ctx context.Context, c client.Client, key client.ObjectKey, node string, nodes []string,
+	ctx context.Context, c client.Client, key client.ObjectKey, node string,
+	nodesFor func(*bgpv1alpha1.NetworkService) ([]string, error),
 ) error {
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current := &bgpv1alpha1.NetworkService{}
@@ -1574,6 +1615,10 @@ func clearNodeConditions(
 			return nil
 		}
 		if current.DeletionTimestamp.IsZero() {
+			nodes, err := nodesFor(current)
+			if err != nil {
+				return err
+			}
 			applySummaryConditions(current, nodes)
 		}
 		return c.Status().Update(ctx, current)
@@ -1777,6 +1822,7 @@ func buildDesiredRule(
 		vips       []netip.Addr
 		v6Backends []gateway.DesiredBackend
 		v4Backends []gateway.DesiredBackend
+		placed     []gateway.PlacedBackend
 	)
 	for _, f := range []struct {
 		family   addrFamily
@@ -1795,12 +1841,15 @@ func buildDesiredRule(
 			unbound = func(b ruleBackend) string { return bindings.unbound(rule, objNS, vip, b) }
 		}
 		var unhealthy func(ruleBackend) bool
-		if rule.Spec.HealthCheck != nil && health.apply {
+		// A rule without a healthCheck still leaves out a backend whose
+		// Local handoff is not ready (bindings.unhealthy).
+		if health.apply {
 			unhealthy = func(b ruleBackend) bool { return bindings.unhealthy(rule, objNS, vip, b) }
 		}
 		fam, err := resolveFamilyBackends(rule, attachments, listeners, sidIndex, owners, f.family, objNS, unbound,
 			unhealthy)
 		unresolved = append(unresolved, fam.unresolved...)
+		placed = append(placed, fam.placed...)
 		rh.unhealthy = append(rh.unhealthy, fam.unhealthy...)
 		rh.noneHealthy = rh.noneHealthy || fam.noneHealthy
 		if err != nil {
@@ -1834,16 +1883,31 @@ func buildDesiredRule(
 	sort.Strings(rh.unhealthy)
 
 	return gateway.DesiredRule{
-		Key:          rule.Namespace + "/" + rule.Name,
-		VPCRef:       rule.Spec.VPCRef,
-		VIPAddresses: vips,
-		Protocol:     string(rule.Spec.Protocol),
-		Port:         port,
-		PortEnd:      rulePortEnd(rule),
-		Affinity:     string(rule.Spec.SessionAffinity),
-		Backends:     v6Backends,
-		IPv4Backends: v4Backends,
+		Key:            rule.Namespace + "/" + rule.Name,
+		VPCRef:         rule.Spec.VPCRef,
+		VIPAddresses:   vips,
+		Protocol:       string(rule.Spec.Protocol),
+		Port:           port,
+		PortEnd:        rulePortEnd(rule),
+		Affinity:       string(rule.Spec.SessionAffinity),
+		Backends:       v6Backends,
+		IPv4Backends:   v4Backends,
+		PlacedBackends: dedupePlaced(placed),
 	}, unresolved, ipv4, rh, nil
+}
+
+// dedupePlaced drops the second family's copy of each backend.
+func dedupePlaced(in []gateway.PlacedBackend) []gateway.PlacedBackend {
+	seen := make(map[netip.Addr]bool, len(in))
+	out := in[:0]
+	for _, b := range in {
+		if seen[b.USID] {
+			continue
+		}
+		seen[b.USID] = true
+		out = append(out, b)
+	}
+	return out
 }
 
 // unservedIPv4Family returns the ipv4Family of IPv4 VIPs left out because
@@ -1882,6 +1946,10 @@ type familyBackends struct {
 	// noneHealthy is set when every candidate backend is Unhealthy, so
 	// backends keeps them all.
 	noneHealthy bool
+
+	// placed is every resolved backend, before binding and health
+	// filtering.
+	placed []gateway.PlacedBackend
 }
 
 // resolveFamilyBackends returns rule's backends of family, each resolved to its
@@ -1935,6 +2003,8 @@ func resolveFamilyBackends(
 		}
 		r := resolved{rb: b, db: gateway.DesiredBackend{Address: b.addr, Port: b.port, USID: usid}}
 		all = append(all, r)
+		out.placed = append(out.placed, gateway.PlacedBackend{Node: b.node, AttachmentUID: string(b.uid),
+			VPC: b.vpc, Slot: srv6.BackendSlot(b.addr, b.port), USID: usid})
 		if unbound == nil {
 			continue
 		}
@@ -2089,12 +2159,25 @@ func (r *NetworkGatewayReconciler) applyBGPAdvertisements(
 		return nil
 	}
 	v4Prefixes, v6Prefixes := prefixesByFamily(desired.VIPAddresses)
+	pp := r.publicPath()
+	if _, ok := pp.withdrawn("v6"); ok {
+		// The public path does not cover IPv6 here (D44): withdraw this
+		// node's -v6 route now, so the VIP's other gateways take its
+		// clients.
+		v6Prefixes = nil
+		if err := r.withdrawFamilyAdvertisement(ctx, objNS, rule, "v6"); err != nil {
+			return err
+		}
+	}
+	if _, ok := pp.withdrawn("v4"); ok {
+		advertiseIPv4 = false
+	}
 	if !advertiseIPv4 {
 		// The gate is closed. Withdraw this node's -v4 route now rather than
 		// through the prune below, which waits for every other family's write
 		// to succeed.
 		v4Prefixes = nil
-		if err := r.withdrawIPv4Advertisement(ctx, objNS, rule); err != nil {
+		if err := r.withdrawFamilyAdvertisement(ctx, objNS, rule, "v4"); err != nil {
 			return err
 		}
 	}
@@ -2189,16 +2272,17 @@ func (r *NetworkGatewayReconciler) applyBGPAdvertisements(
 	return pruneRuleAdvertisements(ctx, r.Client, rule, objNS, r.NodeName, keep)
 }
 
-// withdrawIPv4Advertisement deletes the "-v4" advertisement this node made for
-// rule, if any. It deletes only an object isNodeAdvertisement accepts for this
-// node, so it never removes another node's route.
-func (r *NetworkGatewayReconciler) withdrawIPv4Advertisement(
-	ctx context.Context, objNS string, rule *bgpv1alpha1.NetworkService,
+// withdrawFamilyAdvertisement deletes the advertisement this node made for
+// rule's family ("v4" or "v6"), if any. It deletes only an object
+// isNodeAdvertisement accepts for this node, so it never removes another
+// node's route.
+func (r *NetworkGatewayReconciler) withdrawFamilyAdvertisement(
+	ctx context.Context, objNS string, rule *bgpv1alpha1.NetworkService, family string,
 ) error {
 	adv := &bgpv1alpha1.BGPAdvertisement{}
 	key := types.NamespacedName{
 		Namespace: objNS,
-		Name:      ruleKeyAdvertisementName(client.ObjectKeyFromObject(rule), objNS, r.NodeName, "v4"),
+		Name:      ruleKeyAdvertisementName(client.ObjectKeyFromObject(rule), objNS, r.NodeName, family),
 	}
 	if err := r.Get(ctx, key, adv); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -2328,11 +2412,12 @@ func (r *NetworkGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(edgeListenerBackendsChanged()),
 		)
 	}
-	if r.BackendHealth {
-		// Health applies only while every NetworkGateway in the namespace
-		// reports BackendHealthFiltering, so a gateway appearing, going, or
-		// changing that report re-queues every gateway in the namespace, not
-		// only its own node's.
+	if r.BackendHealth || r.Scope.ProjectServices {
+		// Health applies only while every NetworkGateway serving a rule
+		// reports BackendHealthFiltering, and a project rule is served only
+		// by the gateways whose published VIP pool holds it, so a gateway
+		// appearing, going, or changing either report re-queues every
+		// gateway in the namespace, not only its own node's.
 		b = b.Watches(&bgpv1alpha1.NetworkGateway{}, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
 				return broadcastToGatewayRequests(ctx, r.Client, obj.GetNamespace(), "NetworkGateway", obj.GetName())
@@ -2340,7 +2425,33 @@ func (r *NetworkGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(gatewayHealthFilteringChanged()),
 		)
 	}
+	if r.LocalEvents != nil {
+		// The Local handoff's readiness and the public path's coverage are
+		// published on this node's NetworkGateway and decide which VIP
+		// families it advertises.
+		b = b.WatchesRawSource(source.Channel(r.LocalEvents, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, _ client.Object) []ctrlreconcile.Request {
+				return r.nodeGatewayRequests(ctx)
+			}),
+		))
+	}
 	return b.Named("networkgateway").Complete(r)
+}
+
+// nodeGatewayRequests enqueues every NetworkGateway targeting this node.
+func (r *NetworkGatewayReconciler) nodeGatewayRequests(ctx context.Context) []ctrlreconcile.Request {
+	list := &bgpv1alpha1.NetworkGatewayList{}
+	if err := r.List(ctx, list); err != nil {
+		log.FromContext(ctx).Error(err, "list NetworkGateways for a Local handoff or public path change")
+		return nil
+	}
+	var out []ctrlreconcile.Request
+	for i := range list.Items {
+		if list.Items[i].Spec.TargetRef.Name == r.NodeName {
+			out = append(out, ctrlreconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+		}
+	}
+	return out
 }
 
 // backendAdvertisementPredicate passes only BGPAdvertisement events a pass can
@@ -2701,6 +2812,7 @@ func (r *NetworkGatewayReconciler) finishAddressConvergence(ctx context.Context,
 	desired gateway.EngineState, status *gateway.EngineStatus, cutoff uint64, snapshots ...addressInventory) error {
 	if err := r.Engine.ReconcileOrphans(ctx, desired, cutoff); err != nil {
 		copy := gw.DeepCopy()
+		r.stampStatus(copy)
 		copy.Status.ObservedGeneration = gw.Generation
 		setGatewayCondition(copy, metav1.Condition{Type: bgpv1alpha1.ConditionTypeReady,
 			Status: metav1.ConditionFalse, Reason: "OrphanCleanupFailed", Message: err.Error()})

@@ -49,6 +49,7 @@ var repoRoot = filepath.Join("..", "..", "..")
 // tailnet ServiceAccount with exactly what those grant.
 type policyFixture struct {
 	t        *testing.T
+	cfg      *rest.Config
 	admin    client.Client
 	control  client.Client
 	provider client.Client
@@ -74,25 +75,19 @@ func startPolicyFixture(t *testing.T) *policyFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = te.Stop() })
+	cfg.Wrap(retryUnsyncedPolicy)
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
 	as := func(user string) client.Client {
-		c := rest.CopyConfig(cfg)
-		if user != "" {
-			c.Impersonate = rest.ImpersonationConfig{
-				UserName: "system:serviceaccount:" + tailnetNS + ":" + user,
-				Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:" + tailnetNS, "system:authenticated"},
-			}
-		}
-		cl, err := client.New(c, client.Options{Scheme: scheme})
+		cl, err := client.New(actingAs(cfg, user), client.Options{Scheme: scheme})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return cl
 	}
-	f := &policyFixture{t: t, admin: as(""), control: as(controlSA), provider: as(providerSA)}
+	f := &policyFixture{t: t, cfg: cfg, admin: as(""), control: as(controlSA), provider: as(providerSA)}
 	for _, ns := range []string{gatewayNS, tenantNS} {
 		f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
 	}
@@ -140,6 +135,17 @@ func startPolicyFixture(t *testing.T) *policyFixture {
 		Addresses: []netip.Addr{netip.MustParseAddr("2001:db8::41")},
 	}
 	return f
+}
+
+func actingAs(cfg *rest.Config, user string) *rest.Config {
+	c := rest.CopyConfig(cfg)
+	if user != "" {
+		c.Impersonate = rest.ImpersonationConfig{
+			UserName: "system:serviceaccount:" + tailnetNS + ":" + user,
+			Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:" + tailnetNS, "system:authenticated"},
+		}
+	}
+	return c
 }
 
 func (f *policyFixture) create(obj client.Object) {

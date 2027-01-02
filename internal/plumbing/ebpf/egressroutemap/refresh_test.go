@@ -30,7 +30,7 @@ type answer struct {
 func resolverFor(t *testing.T, answers map[string]answer) {
 	t.Helper()
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(sid net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		a, ok := answers[sid.String()]
 		if !ok {
 			return 0, nil, nil, errors.New("no answer stubbed for " + sid.String())
@@ -361,7 +361,7 @@ func TestRefreshResolvesEachShardOncePerSweep(t *testing.T) {
 
 	calls := map[uformat.LocatorKey]int{}
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(sid net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		addr, _ := netip.AddrFromSlice(sid.To16())
 		key, _ := uformat.LocatorKeyFromAddr(addr)
 		calls[key]++

@@ -36,39 +36,44 @@ type PinnedDatapath struct{ PinDir string }
 // so the link carries only its own address, and a listener's only VIP
 // replies, from the moment usid_egress and tp_deliver are attached to it,
 // then its traffic policy row and programs (attachreg.RegisterHostLink).
-func (d PinnedDatapath) Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr, listener bool) error {
+func (d PinnedDatapath) Register(l Link) error {
 	gates, err := forwardgatemap.OpenPinned(d.PinDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = gates.Close() }()
-	if err := gates.SetLink(ifindex, addr); err != nil {
+	if err := gates.SetLink(l.Index, l.Addr); err != nil {
 		return err
 	}
-	if err := gates.SetListener(ifindex, listener); err != nil {
+	if err := gates.SetListener(l.Index, l.Listener); err != nil {
 		return err
 	}
-	return attachreg.RegisterHostLink(d.PinDir, vrfTable, ifindex, ifname, addr)
+	return attachreg.RegisterHostLink(d.PinDir, l.Table, l.Index, l.Name, l.Addr)
 }
 
 // Unregister implements Datapath: the link's gates first, then its rows. The
 // link row and listener mark stay until Forget, so the link stays gated, and
 // a listener's confined, while it exists. A datapath whose gate maps are not
 // pinned holds no gate.
-func (d PinnedDatapath) Unregister(ifindex uint32) error {
-	gates, err := forwardgatemap.OpenPinned(d.PinDir)
+func (d PinnedDatapath) Unregister(l Link) error {
+	if err := deleteGates(d.PinDir, l.Index); err != nil {
+		return err
+	}
+	return attachreg.UnregisterHostLink(d.PinDir, l.Index)
+}
+
+// deleteGates closes every gate of ifindex. A datapath whose gate maps are
+// not pinned holds no gate.
+func deleteGates(pinDir string, ifindex uint32) error {
+	gates, err := forwardgatemap.OpenPinned(pinDir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
+		return nil
 	case err != nil:
 		return err
-	default:
-		err = gates.DeleteGates(ifindex)
-		_ = gates.Close()
-		if err != nil {
-			return err
-		}
 	}
-	return attachreg.UnregisterHostLink(d.PinDir, ifindex)
+	defer func() { _ = gates.Close() }()
+	return gates.DeleteGates(ifindex)
 }
 
 // Forget implements Datapath.
@@ -85,8 +90,8 @@ func (d PinnedDatapath) Forget(ifindex uint32) error {
 }
 
 // SyncRoutes implements Datapath (attachreg.SyncHostLinkRoutes).
-func (d PinnedDatapath) SyncRoutes(vrfTable uint32, want []netip.Prefix) error {
-	return attachreg.SyncHostLinkRoutes(d.PinDir, vrfTable, want)
+func (d PinnedDatapath) SyncRoutes(vrfTable uint32, links []LinkRoutes) error {
+	return attachreg.SyncHostLinkRoutes(d.PinDir, vrfTable, Want(links))
 }
 
 // EncapMTU returns encap_mtu_table's limit, opening the map for every call
@@ -166,10 +171,29 @@ func (g PinnedGates) Delete(ifindex uint32, prefix netip.Prefix) error {
 // whole node.
 var pass = reconcile.Request{NamespacedName: client.ObjectKey{Name: "node"}}
 
+// revocations returns the events that wake the attachment pass when Worker
+// revokes a claim. Worker reports a revocation over a status stream that no
+// Kubernetes object reflects, so without this the agent would learn of it
+// only at its next pass, up to Resync later. A datapath without Worker
+// claims sends none.
+func (a *Agent) revocations() <-chan event.GenericEvent {
+	ch := make(chan event.GenericEvent, 1)
+	if n, ok := a.Datapath.(interface{ NotifyRevoked(func()) }); ok {
+		n.NotifyRevoked(func() {
+			select {
+			case ch <- event.GenericEvent{Object: &galacticv1alpha1.EdgeAttachment{}}:
+			default: // a wake-up is already pending
+			}
+		})
+	}
+	return ch
+}
+
 // SetupWithManager runs the agent in mgr. The attachment pass runs once at
 // start, before any attachment event, so links left by an earlier process
 // are found even when no attachment remains, then once per attachment change,
-// whenever a gate opens or closes, and every Resync. The gate of each route
+// whenever a gate opens or closes, whenever Worker revokes a claim, and every
+// Resync. The gate of each route
 // accepted on this node is decided on every change to the route, its
 // instance (each renewal), attachment or service, and again before it would
 // expire; expired gates nobody claims are swept every Resync.
@@ -177,6 +201,7 @@ func (a *Agent) SetupWithManager(mgr ctrl.Manager) error {
 	start := make(chan event.GenericEvent, 1)
 	start <- event.GenericEvent{Object: &galacticv1alpha1.EdgeAttachment{}}
 	gated := make(chan event.GenericEvent, 1)
+	revoked := a.revocations()
 	toPass := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{pass}
 	})
@@ -188,6 +213,8 @@ func (a *Agent) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&galacticv1alpha1.EdgeService{}, toPass).
 		WatchesRawSource(source.Channel(start, toPass)).
 		WatchesRawSource(source.Channel(gated, toPass)).
+		// Worker reports a revocation over a stream, not through any object.
+		WatchesRawSource(source.Channel(revoked, toPass)).
 		Complete(reconcile.Func(func(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
 			return reconcile.Result{RequeueAfter: Resync}, a.Reconcile(ctx)
 		})); err != nil {

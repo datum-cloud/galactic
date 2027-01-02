@@ -37,6 +37,10 @@ updates that copy.
 
 The [Fabric API metrics reference](../observability/fabric-api.md) defines each node and gateway metric, its type and meaning. [Telemetry and diagnosis](#telemetry-and-diagnosis) explains how to use them.
 
+## Placement
+
+The `fabric-api` base, which runs the `fabric-api-gateway` Deployment, makes no control-plane placement choice. To keep its pod off control-plane nodes, include `config/components/avoid-control-plane`; see [Keeping the controllers off control-plane nodes](../controller/README.md#keeping-the-controllers-off-control-plane-nodes).
+
 ## Rollout
 
 The `fabric-api` sidecar lives in the `fabric-router` pod, and `/run/frr` stays a
@@ -47,7 +51,7 @@ included. **A sidecar release is a routing rollout.**
 
 1. **Do the prerequisites first**, outside the pods: cert-manager with its
    csi-driver on every fabric node, the Issuer, the cell ConfigMap and the CRD. Roll out the
-   gateway and janitor first; they do not touch `fabric-router`.
+   gateway first; it does not touch `fabric-router`.
 2. **Canary one node.** Stage the change so only one node's pod is recreated
    first, however your delivery system stages a DaemonSet change (the per-node
    overlays used for `galactic-gateway` pin an instance to one node; the same idea

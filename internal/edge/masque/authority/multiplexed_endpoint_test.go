@@ -221,7 +221,7 @@ func managedTransport(t *testing.T, protocol string, server *connectip.Server, h
 }
 
 func managedRequest(t *testing.T, transport http.RoundTripper, protocol, hostname string,
-	credential, selector string, expectedStatus int, authorities ...string) {
+	credential, selector string, expectedStatus int, authorities ...string) http.Header {
 	t.Helper()
 	reader, writer := io.Pipe()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -254,9 +254,10 @@ func managedRequest(t *testing.T, transport http.RoundTripper, protocol, hostnam
 	t.Cleanup(func() { _ = response.Body.Close() })
 	if expectedStatus != http.StatusOK {
 		cancel()
-		return
+		return response.Header
 	}
 	go func() { _, _ = io.Copy(io.Discard, response.Body) }()
+	return response.Header
 }
 
 func nextManagedSession(t *testing.T, backend *managedBackend) *managedPacketSession {

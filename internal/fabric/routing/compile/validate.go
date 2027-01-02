@@ -6,6 +6,7 @@ package compile
 import (
 	"net/netip"
 	"reflect"
+	"strconv"
 
 	networkv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
@@ -100,8 +101,22 @@ func (c *compiler) validateRouter() bool {
 		}
 		c.families[family{af.AFI, af.SAFI}] = true
 	}
+	for _, fs := range r.Spec.FamilySettings {
+		if !c.families[family{fs.AFI, fs.SAFI}] {
+			c.problems.add(ReasonInvalid, obj, "spec.familySettings", "%s %s is not one of the router's families",
+				fs.AFI, fs.SAFI)
+		}
+		if fs.MaximumPaths != nil && *fs.MaximumPaths > frrMaxPaths {
+			c.problems.unsupported(obj, "spec.familySettings.maximumPaths",
+				"the pinned FRR installs at most "+strconv.Itoa(frrMaxPaths)+" paths")
+		}
+	}
 	return true
 }
+
+// frrMaxPaths is the pinned FRR build's multipath limit, which is also its
+// default maximum-paths.
+const frrMaxPaths = 64
 
 // validateParameters checks the class parameters' rendered strings.
 func (c *compiler) validateParameters() {
@@ -130,11 +145,32 @@ func (c *compiler) validateParameters() {
 			c.token(obj, "spec.bmpTargets.connect.sourceInterface", *t.Connect.SourceInterface)
 		}
 	}
+	for _, bp := range p.BFDProfiles {
+		c.token(obj, "spec.bfdProfiles.name", string(bp.Name))
+	}
+}
+
+// checkBFDProfile refuses a transport naming a BFD profile the class
+// parameters do not define.
+func (c *compiler) checkBFDProfile(obj string, t *networkv1alpha1.BGPPeerTransport) {
+	if t == nil || t.BFDProfile == nil {
+		return
+	}
+	for _, bp := range c.in.Parameters.Spec.BFDProfiles {
+		if bp.Name == *t.BFDProfile {
+			return
+		}
+	}
+	c.problems.add(ReasonUnresolvedRef, obj, "spec.transport.bfdProfile",
+		"BFD profile %q is not in the class's FRRRouterParameters spec.bfdProfiles", *t.BFDProfile)
 }
 
 func unicastFamily(afi networkv1alpha1.AFI, safi networkv1alpha1.SAFI) bool {
 	return (afi == networkv1alpha1.AFIIPv4 || afi == networkv1alpha1.AFIIPv6) && safi == networkv1alpha1.SAFIUnicast
 }
+
+// fieldLegacyBFD is the BGPPeer field the typed bfdProfile replaces.
+const fieldLegacyBFD = "spec.bfd"
 
 func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 	obj := objectName("BGPPeer", p.Name)
@@ -142,7 +178,7 @@ func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 	rejected := map[string]bool{
 		"spec.routerSelector":     s.RouterSelector != nil,
 		"spec.ebgpMultiHop":       s.EbgpMultiHop,
-		"spec.bfd":                s.BFD != nil,
+		fieldLegacyBFD:            s.BFD != nil,
 		"spec.gracefulRestart":    s.GracefulRestart != nil,
 		"spec.multiSession":       s.MultiSession,
 		"spec.routeMapIn":         s.RouteMapIn != "",
@@ -160,9 +196,15 @@ func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 		"spec.remotePort":         s.RemotePort != nil,
 	}
 	for field, set := range rejected {
-		if set {
-			c.problems.unsupported(obj, field, "not implemented by the FRR fabric router; use the typed equivalent")
+		if !set {
+			continue
 		}
+		reason := "not implemented by the FRR fabric router; use the typed equivalent"
+		if field == fieldLegacyBFD {
+			reason = "not implemented by the FRR fabric router; set spec.transport.bfdProfile to a profile " +
+				"from the class's FRRRouterParameters spec.bfdProfiles"
+		}
+		c.problems.unsupported(obj, field, reason)
 	}
 	if addr, err := netip.ParseAddr(s.Address); err != nil {
 		c.problems.add(ReasonInvalid, obj, "spec.address", "%q is not an address", s.Address)
@@ -175,6 +217,7 @@ func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 	if s.UpdateSource != nil {
 		c.token(obj, "spec.updateSource", *s.UpdateSource)
 	}
+	c.checkBFDProfile(obj, s.Transport)
 
 	var profile *networkv1alpha1.BGPPeerProfile
 	if s.PeerProfileRef != nil {
@@ -232,6 +275,39 @@ func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 			c.problems.add(ReasonInvalid, obj, fieldFamilySettings, "%s %s is not one of the peer's families",
 				f.afi, f.safi)
 		}
+	}
+	c.checkExtendedNextHop(obj, p, profile)
+}
+
+// checkExtendedNextHop refuses an IPv6 peer active in IPv4 unicast without
+// the extended next hop capability: its IPv4 routes would carry no usable
+// next hop over an IPv6-only link. It also refuses a peer-group member
+// turning off its group's capability, which needs a negated line this
+// renderer does not write.
+func (c *compiler) checkExtendedNextHop(
+	obj string, p *networkv1alpha1.BGPPeer, profile *networkv1alpha1.BGPPeerProfile,
+) {
+	const field = "spec.transport.extendedNextHop"
+	var own, group *bool
+	if p.Spec.Transport != nil {
+		own = p.Spec.Transport.ExtendedNextHop
+	}
+	if profile != nil && profile.Spec.Transport != nil {
+		group = profile.Spec.Transport.ExtendedNextHop
+	}
+	groupOn := group != nil && *group
+	if own != nil && !*own && groupOn {
+		c.problems.unsupported(obj, field, "a peer-group member cannot turn off its group's extended next hop capability")
+		return
+	}
+	enabled := groupOn || (own != nil && *own)
+	addr, err := netip.ParseAddr(p.Spec.Address)
+	if err != nil || addr.Unmap().Is4() || enabled {
+		return
+	}
+	if containsFamilyKey(peerFamilies(p, profile), family{networkv1alpha1.AFIIPv4, networkv1alpha1.SAFIUnicast}) {
+		c.problems.add(ReasonInvalid, obj, field,
+			"IPv6 peer %s activates ipv4 unicast without the extended next hop capability", addr)
 	}
 }
 
@@ -325,6 +401,7 @@ func (c *compiler) resolveProfile(obj, field, name string) *networkv1alpha1.BGPP
 func (c *compiler) validateProfile(profile *networkv1alpha1.BGPPeerProfile) {
 	obj := objectName("BGPPeerProfile", profile.Name)
 	c.token(obj, "spec.frr.peerGroupName", profileName(profile))
+	c.checkBFDProfile(obj, profile.Spec.Transport)
 	for i := range profile.Spec.AddressFamilies {
 		fs := &profile.Spec.AddressFamilies[i]
 		if !unicastFamily(fs.AFI, fs.SAFI) {

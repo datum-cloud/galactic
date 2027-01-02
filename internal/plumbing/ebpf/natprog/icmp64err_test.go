@@ -77,9 +77,19 @@ func TestNat64ICMPError_TranslatesPerRFC7915(t *testing.T) {
 			wantType: icmpv6PacketTooBig, wantWord: 1320,
 		},
 		{
-			// RFC 1191's greatest plateau below 1400 is 1006.
+			// RFC 1191's greatest plateau below 1400 is 1006, and 1026 is
+			// under the IPv6 minimum, so the tenant is told 1280.
 			name: "fragmentation needed without an MTU", typ: icmpDestUnreach, code: 4,
-			quotedLen: quotedTotalLength, wantType: icmpv6PacketTooBig, wantWord: 1026,
+			quotedLen: quotedTotalLength, wantType: icmpv6PacketTooBig, wantWord: 1280,
+		},
+		{
+			// A path MTU below 1260 would read as less than 1280 once 20 is added.
+			name: "fragmentation needed below the IPv6 minimum", typ: icmpDestUnreach, code: 4, word: 1000,
+			wantType: icmpv6PacketTooBig, wantWord: 1280,
+		},
+		{
+			name: "fragmentation needed at the IPv6 minimum", typ: icmpDestUnreach, code: 4, word: 1260,
+			wantType: icmpv6PacketTooBig, wantWord: 1280,
 		},
 		{
 			name: "parameter problem at TTL", typ: icmpParamProblem, code: 0, word: 8 << 24,

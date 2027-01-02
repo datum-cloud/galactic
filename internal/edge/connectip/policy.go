@@ -59,7 +59,7 @@ const (
 	// reasonHopLimit is a packet toward the client whose hop limit would
 	// reach zero on encapsulation.
 	reasonHopLimit = "hop_limit"
-	// reasonNoSession is a packet from the device for a /96 with no open
+	// reasonNoSession is a packet from the device for a prefix with no open
 	// session.
 	reasonNoSession = "no_session"
 	// reasonPathMTU is a packet toward the client of at most MinInnerMTU
@@ -84,8 +84,8 @@ func deny(direction, reason string) {
 }
 
 // packetPolicy is one session's packet policy. A packet toward the gVPC
-// must come from the connector's /96 and go to an advertised route; a
-// packet toward the client must go to the /96 and come from a route, or be
+// must come from the session's prefix and go to an advertised route; a
+// packet toward the client must go to the prefix and come from a route, or be
 // an ICMPv6 error about a packet the client sent to a route.
 type packetPolicy struct {
 	prefix netip.Prefix

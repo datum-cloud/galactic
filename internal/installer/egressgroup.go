@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -89,8 +90,11 @@ type egressGroup struct {
 	// configured shard and no published group keeps traffic policy
 	// unsynced and fails closed.
 	natLocators func([]net.IP)
-	pinDir      string
-	trigger     chan struct{}
+	// afterSweep, when set, runs after every sweep. Dedicated placement uses
+	// it to re-place on the route and neighbor changes that trigger sweeps.
+	afterSweep func()
+	pinDir     string
+	trigger    chan struct{}
 
 	// nodeName is this node's name, which marks the EgressShards running on
 	// it as local members. Empty marks none.
@@ -124,6 +128,13 @@ type egressGroup struct {
 	// locators is the set of /64 locators the groups' candidates live in,
 	// for the netlink filter. Written by the sweep goroutine.
 	locators atomic.Pointer[[]netip.Prefix]
+
+	// localRows is egress_local_shard's rows as this sweep read them, and
+	// localRowsKnown whether it could: a datapath older than the map has
+	// none, and the sweep then places nothing on this node's own shard.
+	// Written and read by the sweep goroutine only.
+	localRows      map[uint32]egressroutemap.LocalShard
+	localRowsKnown bool
 
 	mu sync.Mutex
 	// active, stale and ineligible are each class's last applied counts,
@@ -191,12 +202,17 @@ func (g *egressGroup) run(ctx context.Context) {
 		case <-time.After(egressGroupDebounce):
 		}
 		g.sweep(ctx)
+		if g.afterSweep != nil {
+			g.afterSweep()
+		}
 	}
 }
 
 // policy is the group policy cfg asks for, for class.
 func (g *egressGroup) policy(class egressroutemap.TranslationClass, ineligible int) egressroutemap.GroupPolicy {
-	policy := egressroutemap.GroupPolicy{Class: class, PinIdle: g.cfg.PinIdle, Ineligible: ineligible}
+	policy := egressroutemap.GroupPolicy{
+		Class: class, PinIdle: g.cfg.PinIdle, Ineligible: ineligible, PreferLocal: g.cfg.PreferLocal,
+	}
 	if g.cfg.Hash == config.EgressHashFlow {
 		policy.Hash = egressroutemap.HashFlow
 	}
@@ -243,8 +259,64 @@ func (g *egressGroup) sweep(ctx context.Context) {
 		defer func() { _ = groupsCloser.Close() }()
 	}
 
+	g.localRows, g.localRowsKnown = readLocalShards(g.pinDir)
+
 	if err := g.sweepWith(ctx, table, groups, foreignTableIDs); err == nil {
 		g.ctl.SweepSucceeded(time.Now())
+	}
+}
+
+// readLocalShards reads egress_local_shard's rows, and reports false when
+// the map is missing or unreadable.
+func readLocalShards(pinDir string) (map[uint32]egressroutemap.LocalShard, bool) {
+	t, err := egressroutemap.OpenPinnedLocalShardTable(pinDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Error("egress_local_shard unavailable; placing no class route on this node's own shard", "err", err)
+		}
+		return nil, false
+	}
+	defer func() { _ = t.Close() }()
+	rows, err := t.All()
+	if err != nil {
+		slog.Error("Failed to read egress_local_shard; placing no class route on this node's own shard", "err", err)
+		return nil, false
+	}
+	return rows, true
+}
+
+// localShardPollInterval is how often watchLocalShards reads
+// egress_local_shard. A BPF map raises no event when Galactic Worker writes
+// it, so a change is noticed by polling.
+var localShardPollInterval = time.Second
+
+// watchLocalShards kicks a sweep whenever egress_local_shard's rows change,
+// so an ordered-mode class route moves onto or off this node's own shard
+// within a poll of Worker writing or removing its row rather than at the
+// next refresh tick. Hashed mode needs no sweep for that, since usid_egress
+// reads the rows itself, but a sweep is harmless there.
+func (g *egressGroup) watchLocalShards(ctx context.Context) {
+	ticker := time.NewTicker(localShardPollInterval)
+	defer ticker.Stop()
+	var last map[uint32]egressroutemap.LocalShard
+	known := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		rows, ok := readLocalShards(g.pinDir)
+		if !ok {
+			continue
+		}
+		if known && maps.Equal(rows, last) {
+			continue
+		}
+		if known || len(rows) > 0 {
+			g.kick()
+		}
+		last, known = rows, true
 	}
 }
 
@@ -693,7 +765,7 @@ func (g *egressGroup) logApplied(class egressroutemap.TranslationClass, result e
 	}
 	slog.Info("Egress shard group updated", "class", class.String(),
 		"generation", result.Generation, "candidates", len(result.Shards), "active", result.Active(),
-		"hash", g.cfg.Hash, "pinIdle", g.cfg.PinIdle)
+		"hash", g.cfg.Hash, "pinIdle", g.cfg.PinIdle, "preferLocal", g.cfg.PreferLocal)
 }
 
 // resetCounter zeroes a slot's per-CPU packet and byte counters, so a shard
@@ -721,6 +793,20 @@ func (g *egressGroup) refresh(
 	table *egressroutemap.EgressRouteTable, foreignTableIDs map[uint32]struct{}, shardSIDs []net.IP,
 	classOf map[uint32]egressroutemap.TranslationClass, opts ...egressroutemap.RefreshOption,
 ) (egressroutemap.RefreshResult, error) {
+	// Worker's Fabric module keeps the tenant routes of the VPCs it owns
+	// current. A sweep that cannot tell which those are would rewrite them
+	// outside their fence, so it is skipped, as for the sidecar's tables.
+	workerTables, err := workerTenantTablesFn()
+	if err != nil {
+		g.ctl.SweepError("refresh")
+		slog.Error("egress_route_table refresh sweep skipped: could not read which VPCs galactic-worker owns",
+			"err", err)
+		return egressroutemap.RefreshResult{}, err
+	}
+	opts = append(opts, egressroutemap.WithoutTenantRoutes(workerTables))
+	if g.localRowsKnown {
+		opts = append(opts, egressroutemap.WithLocalShards(g.localRows))
+	}
 	result, err := table.Refresh(foreignTableIDs, shardSIDs, opts...)
 	if err != nil {
 		g.ctl.SweepError("refresh")

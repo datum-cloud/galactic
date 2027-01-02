@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	clientretry "k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -73,6 +74,13 @@ type ServiceRoutePolicyReconciler struct {
 	conflicted map[types.NamespacedName]bool
 	requeue    chan event.GenericEvent
 
+	// conflictClaims caches each policy's claims across conflict scans
+	// (conflictingPolicies), so a scan compiles only the policies whose
+	// inputs changed. compileHook, when set, is called on every compile;
+	// tests count compiles with it.
+	conflictClaims map[types.NamespacedName]conflictEntry
+	compileHook    func()
+
 	// devices maps each interface name an applied intent uses to the
 	// policies using it, so an interface event requeues them
 	// (InterfaceChanged). It has its own lock so the interface watch never
@@ -90,6 +98,9 @@ func (r *ServiceRoutePolicyReconciler) compile(policy *networkv1alpha1.ServiceRo
 	endpoint *networkv1alpha1.ServiceEndpoint, attachments []*cloudv1alpha1.VPCAttachment, node string,
 	resolveSID serviceplan.SIDResolver, vpcIdentity string, edge serviceplan.EdgeInputs,
 ) ([]serviceroute.RouteIntent, error) {
+	if r.compileHook != nil {
+		r.compileHook()
+	}
 	return serviceplan.CompileWithOptions(policy, endpoint, attachments, node, resolveSID,
 		serviceplan.CompileOptions{ConsumerVPCIdentity: vpcIdentity, SpreadPairing: r.SpreadPairing, Edge: edge})
 }
@@ -393,19 +404,48 @@ func (r *ServiceRoutePolicyReconciler) setAccepted(
 	status metav1.ConditionStatus,
 	reason, message string,
 ) error {
-	before := policy.Status.DeepCopy()
-	policy.Status.ObservedGeneration = policy.Generation
-	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+	desired := metav1.Condition{
 		Type:               networkv1alpha1.ConditionTypeServiceRouteAccepted,
 		Status:             status,
 		ObservedGeneration: policy.Generation,
 		Reason:             reason,
 		Message:            message,
-	})
-	if reflect.DeepEqual(before, &policy.Status) {
+	}
+	apply := func(obj *networkv1alpha1.ServiceRoutePolicy) bool {
+		before := obj.Status.DeepCopy()
+		obj.Status.ObservedGeneration = policy.Generation
+		meta.SetStatusCondition(&obj.Status.Conditions, desired)
+		return !reflect.DeepEqual(before, &obj.Status)
+	}
+	if !apply(policy.DeepCopy()) {
 		return nil
 	}
-	if err := r.Status().Update(ctx, policy); err != nil {
+	// Every node that runs the router accepts the same shared policy, so a
+	// write from a stale copy loses to another node's. Read the policy again
+	// on a conflict, and write nothing once another node has already recorded
+	// the same result.
+	key := types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
+	err := clientretry.RetryOnConflict(clientretry.DefaultBackoff, func() error {
+		current := &networkv1alpha1.ServiceRoutePolicy{}
+		if err := r.Get(ctx, key, current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != policy.UID || current.Generation != policy.Generation {
+			// The change requeues the policy, which then records its own
+			// result; this stale result must not overwrite it.
+			return nil
+		}
+		if !apply(current) {
+			current.DeepCopyInto(policy)
+			return nil
+		}
+		if err := r.Status().Update(ctx, current); err != nil {
+			return err
+		}
+		current.DeepCopyInto(policy)
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("update ServiceRoutePolicy status: %w", err)
 	}
 	return nil
@@ -652,6 +692,18 @@ func (r *ServiceRoutePolicyReconciler) syncAllPolicies(ctx context.Context) erro
 func (r *ServiceRoutePolicyReconciler) consumerVPCIdentity(
 	ctx context.Context, policy *networkv1alpha1.ServiceRoutePolicy,
 ) (string, error) {
+	return resolveConsumerVPCIdentity(policy, func(key types.NamespacedName) (*cloudv1alpha1.VPC, error) {
+		vpc := &cloudv1alpha1.VPC{}
+		return vpc, r.Get(ctx, key, vpc)
+	})
+}
+
+// resolveConsumerVPCIdentity returns the allocated identity of the VPC policy
+// pins, reading it through lookup. Every caller gets the same validation
+// whether lookup reads one object or an indexed list.
+func resolveConsumerVPCIdentity(policy *networkv1alpha1.ServiceRoutePolicy,
+	lookup func(types.NamespacedName) (*cloudv1alpha1.VPC, error),
+) (string, error) {
 	if policy.Spec.ConsumerVPCRef == nil {
 		if policy.Spec.Frontend != nil {
 			return "", errors.New("frontend translation requires consumerVPCRef")
@@ -662,9 +714,9 @@ func (r *ServiceRoutePolicyReconciler) consumerVPCIdentity(
 		return "", errors.New("consumerVPCRef requires name and UID")
 	}
 	ref := policy.Spec.ConsumerVPCRef
-	vpc := &cloudv1alpha1.VPC{}
 	key := types.NamespacedName{Namespace: policy.Namespace, Name: ref.Name}
-	if err := r.Get(ctx, key, vpc); err != nil {
+	vpc, err := lookup(key)
+	if err != nil {
 		return "", fmt.Errorf("resolve consumer VPC %s: %w", key, err)
 	}
 	if vpc.DeletionTimestamp != nil {

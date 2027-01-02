@@ -34,6 +34,25 @@ const (
 	// ambiguous.
 	EnvCNIEBPFInterfaces = "GALACTIC_CNI_EBPF_INTERFACES"
 
+	// EnvCNIEBPFInterfacesByNode gives individual nodes their own
+	// EnvCNIEBPFInterfaces list: entries separated by semicolons or newlines,
+	// each "node=iface[,iface...]". A listed node's entry replaces the
+	// cluster-wide list; other nodes keep it. It lets one DaemonSet name a
+	// tagged transport side where the same interface plays a different side on
+	// another node. Read only by galactic-cni init and run.
+	EnvCNIEBPFInterfacesByNode = "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE"
+
+	// EnvCNIEBPFPublicInterface names which of the node's selected interfaces
+	// is its public side, where a DSR backend's reply leaves. A bare name
+	// applies to every node; entries "node=iface", separated by semicolons or
+	// newlines, set it for one node and override the bare name there. The
+	// interface must be in the node's EnvCNIEBPFInterfaces list, and the rest
+	// of that list is then the fabric side. Mode and VLAN ID are derived from
+	// the interface, never configured. Unset, every selected interface is
+	// unassigned and the reply leaves through the first one that has a
+	// neighbor.
+	EnvCNIEBPFPublicInterface = "GALACTIC_CNI_EBPF_PUBLIC_INTERFACE"
+
 	// EnvCNIEBPFFilterPriority overrides the tc priority the uSID datapath's
 	// ingress filter attaches at, the default being the highest tc allows. A
 	// cluster CNI may run its own programs on the same hook, and that default
@@ -56,6 +75,14 @@ const (
 	// filter mode: off (the default), audit or enforce. Read only by
 	// galactic-cni run.
 	EnvCNISRv6SourceFilter = "GALACTIC_CNI_SRV6_SOURCE_FILTER"
+
+	// EnvCNITenantSourceCheck sets the uSID datapath's tenant source-block check
+	// mode: off (the default), audit or enforce. The check compares the IPv6
+	// source of a workload's packets with the block its attachment owns. An
+	// attachment that holds a dedicated-egress rule is checked in enforce mode
+	// whatever this says. An unknown value stops galactic-cni run at startup.
+	// Read only by galactic-cni run.
+	EnvCNITenantSourceCheck = "GALACTIC_CNI_TENANT_SOURCE_CHECK"
 
 	// EnvCNISRv6DomainPrefixes is a comma-separated list of the IPv6 prefixes
 	// the fabric's locators are allocated from. Only routes inside them become
@@ -104,6 +131,20 @@ const (
 	// route, which is no egress capability rather than an error.
 	EnvCNIEgressShardSIDs = "GALACTIC_CNI_EGRESS_SHARD_SIDS"
 
+	// EnvCNIEgressShardSIDsByNode gives individual nodes their own
+	// EnvCNIEgressShardSIDs list: entries separated by semicolons or newlines,
+	// each "node=sid[,sid...]", the syntax of EnvCNIEBPFInterfacesByNode. A
+	// listed node's entry replaces the shared list; other nodes keep it.
+	//
+	// Ordered mode picks the first shard in the list that resolves, so this is
+	// how a node that runs a shard of its own puts that shard first while
+	// every other node keeps its own order: local-first ordering from one
+	// DaemonSet. Hashed mode reads neither list.
+	//
+	// Read only by galactic-cni init, which writes the node's resolved list
+	// into the conflist in place of the shared one; see ResolveEgressShardSIDs.
+	EnvCNIEgressShardSIDsByNode = "GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE"
+
 	// EnvCNIDANDir overrides where Directly Attachable Network files are
 	// written, for a node whose shim reads somewhere other than the default.
 	//
@@ -127,6 +168,21 @@ const (
 	// route -- not an error.
 	EnvCNINAT64Prefix = "GALACTIC_CNI_NAT64_PREFIX"
 
+	// EnvCNINAT64PrefixByNode gives individual nodes their own
+	// EnvCNINAT64Prefix list: entries separated by semicolons or newlines, each
+	// "node=prefix[,prefix...]", the syntax of EnvCNIEgressShardSIDsByNode. A
+	// listed node's entry replaces the cell-wide list; other nodes keep it.
+	//
+	// The cell-wide list is one value for every node, so it cannot describe a
+	// cell whose sites translate different prefixes. A node routes one class per
+	// prefix in its list, and dedicated egress pins a workload only on a node
+	// whose own shard translates every one of them, so each node needs the
+	// prefix its own site's shard translates.
+	//
+	// Read only by galactic-cni init, which writes the node's resolved list into
+	// the conflist in place of the cell-wide one; see ResolveNAT64Prefix.
+	EnvCNINAT64PrefixByNode = "GALACTIC_CNI_NAT64_PREFIX_BY_NODE"
+
 	// EnvCNIEgressMode selects how a tenant VRF's egress reaches the
 	// cluster's egress shards. EgressModeOrdered, the default, sends each VRF
 	// to the first shard in EnvCNIEgressShardSIDs that resolves.
@@ -149,6 +205,21 @@ const (
 	// duration ("0", "0s", "0m") turns pinning off. The default,
 	// DefaultEgressPinIdle, is the egress shard's longest idle timeout.
 	EnvCNIEgressPinIdle = "GALACTIC_CNI_EGRESS_PIN_IDLE"
+
+	// EnvCNIEgressDedicatedDrain was how long a workload that holds a
+	// dedicated-egress rule stayed on its active shard once that shard was
+	// draining. Dedicated egress now uses only the node's own shard and a
+	// drain does not move it, so nothing reads this name.
+	//
+	// Deprecated: no effect.
+	EnvCNIEgressDedicatedDrain = "GALACTIC_CNI_EGRESS_DEDICATED_DRAIN"
+
+	// EnvCNIEgressPreferLocal, when true, makes hashed mode send every new
+	// tenant address of a VPC with a local NAT shard to that shard while it is
+	// alive and not draining, instead of giving it one Maglev share. Otherwise
+	// the VPC's tenants hash across the remote shards. A live pin still wins.
+	// Accepts strconv.ParseBool values; default false.
+	EnvCNIEgressPreferLocal = "GALACTIC_CNI_EGRESS_PREFER_LOCAL"
 
 	// EnvCNIEgressPoolMinActive is the fewest active egress shards the cluster
 	// is expected to have. It is exported as a metric for the pool alert to
@@ -251,6 +322,8 @@ type EgressGroupConfig struct {
 	Mode    EgressMode
 	Hash    string
 	PinIdle time.Duration
+	// PreferLocal is EnvCNIEgressPreferLocal.
+	PreferLocal bool
 	// MinActive is EnvCNIEgressPoolMinActive.
 	MinActive int
 }
@@ -293,6 +366,14 @@ func ParseEgressGroupConfig(getenv func(string) string) (EgressGroupConfig, erro
 			cfg.PinIdle = idle
 		}
 	}
+	if raw := strings.TrimSpace(getenv(EnvCNIEgressPreferLocal)); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s=%q: want true or false", EnvCNIEgressPreferLocal, raw))
+		} else {
+			cfg.PreferLocal = on
+		}
+	}
 	if raw := strings.TrimSpace(getenv(EnvCNIEgressPoolMinActive)); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 0 {
@@ -333,6 +414,10 @@ type CNIConfig struct {
 	// same environment-over-conflist-over-default resolution as EgressShardSIDs,
 	// not a plain environment read at the call site.
 	EBPFInterfaces string
+
+	// EBPFPublicInterface is this node's public interface as the installer
+	// resolved it from EnvCNIEBPFPublicInterface: a bare name, or empty.
+	EBPFPublicInterface string
 }
 
 // NewCNIConfig creates a new CNI config resolver. Callers should invoke this
@@ -348,7 +433,7 @@ func (c *CNIConfig) Resolve(conflist *ConflistValues) {
 	var (
 		cnflistNode, cnflistKube, cnflistNS, cnflistLog, cnflistLevel string
 		cnflistShardSIDs, cnflistNAT64Prefix, cnflistEBPFIfaces       string
-		cnflistDANDir                                                 string
+		cnflistDANDir, cnflistEBPFPublic                              string
 	)
 	if conflist != nil {
 		cnflistNode = conflist.NodeName
@@ -360,6 +445,7 @@ func (c *CNIConfig) Resolve(conflist *ConflistValues) {
 		cnflistNAT64Prefix = conflist.NAT64Prefix
 		cnflistEBPFIfaces = conflist.EBPFInterfaces
 		cnflistDANDir = conflist.DANDir
+		cnflistEBPFPublic = conflist.EBPFPublicInterface
 	}
 
 	// NodeName: env > conflist > legacy fallback > (no default)
@@ -393,6 +479,9 @@ func (c *CNIConfig) Resolve(conflist *ConflistValues) {
 	// auto-detection, not an error.
 	c.EBPFInterfaces = resolveEnv(EnvCNIEBPFInterfaces, cnflistEBPFIfaces, "")
 
+	// No default: empty means no public side is named.
+	c.EBPFPublicInterface = resolveEnv(EnvCNIEBPFPublicInterface, cnflistEBPFPublic, "")
+
 	c.DANDir = resolveEnv(EnvCNIDANDir, cnflistDANDir, dan.DefaultDir)
 }
 
@@ -408,6 +497,8 @@ type ConflistValues struct {
 	NAT64Prefix     string
 	EBPFInterfaces  string
 	DANDir          string
+	// EBPFPublicInterface is the conflist's ebpf_public_interface.
+	EBPFPublicInterface string
 }
 
 // ParseEgressShardSIDs splits a comma-separated egress shard SID list into addresses,
@@ -435,8 +526,137 @@ func ParseEgressShardSIDs(raw string) ([]net.IP, error) {
 	return sids, nil
 }
 
+// ResolveEgressShardSIDs returns node's egress shard list: its entry in
+// EnvCNIEgressShardSIDsByNode when it has one, otherwise EnvCNIEgressShardSIDs
+// verbatim. It reads both through getenv.
+//
+// A malformed EnvCNIEgressShardSIDsByNode, or one set where node is empty, is
+// an error, so a typo stops galactic-cni init instead of quietly giving the
+// node the shared order. own reports whether the list came from node's own
+// entry.
+func ResolveEgressShardSIDs(getenv func(string) string, node string) (sids string, own bool, err error) {
+	shared := getenv(EnvCNIEgressShardSIDs)
+	raw := getenv(EnvCNIEgressShardSIDsByNode)
+	if strings.TrimSpace(raw) == "" {
+		return shared, false, nil
+	}
+	byNode, err := ParseEgressShardSIDsByNode(raw)
+	if err != nil {
+		return "", false, err
+	}
+	if node == "" {
+		return "", false, fmt.Errorf("%s is set but the node name is unknown", EnvCNIEgressShardSIDsByNode)
+	}
+	list, ok := byNode[node]
+	if !ok {
+		return shared, false, nil
+	}
+	return list, true, nil
+}
+
+// ParseEgressShardSIDsByNode parses EnvCNIEgressShardSIDsByNode into each
+// node's comma-separated SID list, in the order given. Entries are separated
+// by semicolons or newlines, and blank entries are skipped, so a YAML block
+// scalar with a trailing newline works. An entry without "=", an empty node
+// name, a node listed twice, an entry with no SIDs or an entry that
+// ParseEgressShardSIDs rejects is an error.
+func ParseEgressShardSIDsByNode(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	for entry := range strings.FieldsFuncSeq(raw, func(r rune) bool { return r == ';' || r == '\n' }) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		node, list, ok := strings.Cut(entry, "=")
+		node = strings.TrimSpace(node)
+		if !ok || node == "" {
+			return nil, fmt.Errorf("%s entry %q is not node=sid[,sid...]", EnvCNIEgressShardSIDsByNode, entry)
+		}
+		if _, dup := out[node]; dup {
+			return nil, fmt.Errorf("%s lists node %q twice", EnvCNIEgressShardSIDsByNode, node)
+		}
+		sids, err := ParseEgressShardSIDs(list)
+		if err != nil {
+			return nil, fmt.Errorf("%s entry for node %q: %w", EnvCNIEgressShardSIDsByNode, node, err)
+		}
+		if len(sids) == 0 {
+			return nil, fmt.Errorf("%s entry for node %q names no shard SIDs", EnvCNIEgressShardSIDsByNode, node)
+		}
+		parts := make([]string, len(sids))
+		for i, sid := range sids {
+			parts[i] = sid.String()
+		}
+		out[node] = strings.Join(parts, ",")
+	}
+	return out, nil
+}
+
 // nat64PrefixLen is the only NAT64 prefix length the shard datapath supports.
 const nat64PrefixLen = 96
+
+// ResolveNAT64Prefix returns node's NAT64 prefix list: its entry in
+// EnvCNINAT64PrefixByNode when it has one, otherwise EnvCNINAT64Prefix
+// verbatim. It reads both through getenv.
+//
+// A malformed EnvCNINAT64PrefixByNode, or one set where node is empty, is an
+// error, so a typo stops galactic-cni init instead of quietly giving the node
+// the cell-wide list. own reports whether the list came from node's own entry.
+func ResolveNAT64Prefix(getenv func(string) string, node string) (prefixes string, own bool, err error) {
+	shared := getenv(EnvCNINAT64Prefix)
+	raw := getenv(EnvCNINAT64PrefixByNode)
+	if strings.TrimSpace(raw) == "" {
+		return shared, false, nil
+	}
+	byNode, err := ParseNAT64PrefixesByNode(raw)
+	if err != nil {
+		return "", false, err
+	}
+	if node == "" {
+		return "", false, fmt.Errorf("%s is set but the node name is unknown", EnvCNINAT64PrefixByNode)
+	}
+	list, ok := byNode[node]
+	if !ok {
+		return shared, false, nil
+	}
+	return list, true, nil
+}
+
+// ParseNAT64PrefixesByNode parses EnvCNINAT64PrefixByNode into each node's
+// comma-separated prefix list, in the order given and with host bits masked
+// off. Entries are separated by semicolons or newlines, and blank entries are
+// skipped, so a YAML block scalar with a trailing newline works. An entry
+// without "=", an empty node name, a node listed twice, an entry with no
+// prefixes or an entry that ParseNAT64Prefixes rejects is an error.
+func ParseNAT64PrefixesByNode(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	for entry := range strings.FieldsFuncSeq(raw, func(r rune) bool { return r == ';' || r == '\n' }) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		node, list, ok := strings.Cut(entry, "=")
+		node = strings.TrimSpace(node)
+		if !ok || node == "" {
+			return nil, fmt.Errorf("%s entry %q is not node=prefix[,prefix...]", EnvCNINAT64PrefixByNode, entry)
+		}
+		if _, dup := out[node]; dup {
+			return nil, fmt.Errorf("%s lists node %q twice", EnvCNINAT64PrefixByNode, node)
+		}
+		prefixes, err := ParseNAT64Prefixes(list)
+		if err != nil {
+			return nil, fmt.Errorf("%s entry for node %q: %w", EnvCNINAT64PrefixByNode, node, err)
+		}
+		if len(prefixes) == 0 {
+			return nil, fmt.Errorf("%s entry for node %q names no prefixes", EnvCNINAT64PrefixByNode, node)
+		}
+		parts := make([]string, len(prefixes))
+		for i, p := range prefixes {
+			parts[i] = p.String()
+		}
+		out[node] = strings.Join(parts, ",")
+	}
+	return out, nil
+}
 
 // ParseNAT64Prefixes splits a comma-separated NAT64 prefix list, trimming
 // whitespace and skipping blank entries as ParseEgressShardSIDs does. Every

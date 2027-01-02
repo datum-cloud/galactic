@@ -35,9 +35,15 @@ type Maps struct {
 	EgressRoute  *egressroutemap.EgressRouteTable
 	NodeSource   *egressroutemap.NodeSourceAddress
 	PublicUplink *egressroutemap.PublicUplink
+	// FabricUplink is nil when the running datapath predates
+	// fabric_uplink_table.
+	FabricUplink *egressroutemap.FabricUplink
 	// ShardGroups is nil on a datapath older than the shard group maps,
 	// which runs in ordered mode.
 	ShardGroups *egressroutemap.ShardGroupTable
+	// LocalShards is nil on a datapath older than egress_local_shard, which
+	// has no rows.
+	LocalShards *egressroutemap.LocalShardTable
 
 	// routePrefixes is egress_route_table's exact prefixes by VRF table,
 	// read on first use and updated with every route this Maps writes.
@@ -138,6 +144,15 @@ func OpenPinnedMaps(pinDir string) (*Maps, io.Closer, error) {
 	}
 	m.PublicUplink, cs = uplink, append(cs, uplinkCloser)
 
+	fabric, fabricCloser, err := egressroutemap.OpenPinnedFabricUplink(pinDir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fail(fmt.Errorf("open pinned fabric_uplink_table: %w", err))
+	default:
+		m.FabricUplink, cs = fabric, append(cs, fabricCloser)
+	}
+
 	groups, groupsCloser, err := egressroutemap.OpenPinnedShardGroupTable(pinDir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -145,6 +160,15 @@ func OpenPinnedMaps(pinDir string) (*Maps, io.Closer, error) {
 		return fail(fmt.Errorf("open pinned egress shard group: %w", err))
 	default:
 		m.ShardGroups, cs = groups, append(cs, groupsCloser)
+	}
+
+	shards, err := egressroutemap.OpenPinnedLocalShardTable(pinDir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fail(fmt.Errorf("open pinned egress_local_shard: %w", err))
+	default:
+		m.LocalShards, cs = shards, append(cs, shards)
 	}
 
 	return &m, cs, nil
@@ -156,6 +180,7 @@ type Counts struct {
 	Function          int
 	NodeSource        int
 	PublicUplink      int
+	FabricUplink      int
 	VRF               int
 	VPCAttribution    int
 	IfindexVRF        int
@@ -171,6 +196,7 @@ func (c *Counts) Add(o Counts) {
 	c.Function += o.Function
 	c.NodeSource += o.NodeSource
 	c.PublicUplink += o.PublicUplink
+	c.FabricUplink += o.FabricUplink
 	c.VRF += o.VRF
 	c.VPCAttribution += o.VPCAttribution
 	c.IfindexVRF += o.IfindexVRF
@@ -182,7 +208,7 @@ func (c *Counts) Add(o Counts) {
 
 // Total is the number of rows written across every map.
 func (c Counts) Total() int {
-	return c.Locator + c.Function + c.NodeSource + c.PublicUplink + c.VRF + c.VPCAttribution +
+	return c.Locator + c.Function + c.NodeSource + c.PublicUplink + c.FabricUplink + c.VRF + c.VPCAttribution +
 		c.IfindexVRF + c.EgressKind + c.TenantGateway + c.LocalEgressRoutes + c.ShardEgressRoutes
 }
 
@@ -193,6 +219,7 @@ func (c Counts) LogAttrs() []any {
 		"functionTable", c.Function,
 		"nodeSrcAddrTable", c.NodeSource,
 		"publicUplinkTable", c.PublicUplink,
+		"fabricUplinkTable", c.FabricUplink,
 		"vrfTable", c.VRF,
 		"vpcAttributionTable", c.VPCAttribution,
 		"ifindexVRFTable", c.IfindexVRF,
@@ -203,21 +230,36 @@ func (c Counts) LogAttrs() []any {
 	}
 }
 
-// UplinkResolver resolves this node's fabric-uplink next hop: the link index
-// and the destination and source MACs public_uplink_table holds.
-type UplinkResolver func() (linkIndex int, dmac, smac net.HardwareAddr, err error)
+// UplinkResolver resolves this node's public_uplink_table rows: one per
+// uplink, a down row for one that has lost its carrier or router. It returns
+// an error when no uplink resolves.
+type UplinkResolver func() ([]egressroutemap.UplinkRow, error)
+
+// FabricUplinkResolver resolves this node's fabric next hop: the link index
+// and the destination and source MACs fabric_uplink_table holds.
+type FabricUplinkResolver func() (linkIndex int, dmac, smac net.HardwareAddr, err error)
+
+// UplinkResolvers resolves the next hops FillNode keeps current. Public is
+// where a DSR reply leaves (srv6.ResolvePublicUplinks) and Fabric where a
+// private-service tunnel packet leaves (srv6.ResolveFabricUplink). A nil
+// resolver leaves its rows alone.
+type UplinkResolvers struct {
+	Public UplinkResolver
+	Fabric FabricUplinkResolver
+}
 
 // FillNode writes this node's own rows that are missing: locator_table and
 // function_table for node's Block, and node_src_addr_table. It also rewrites
-// public_uplink_table whenever the uplink it resolves differs from the one
-// stored, so a reply never stays pinned to an uplink that lost its carrier or
-// neighbor. A node with no SRv6 identity writes nothing.
+// each public_uplink_table row whose resolved uplink differs from the one stored,
+// and fabric_uplink_table whenever its resolved next hop differs, so traffic
+// never stays pinned to an uplink that lost its carrier or neighbor. A node
+// with no SRv6 identity writes nothing.
 //
-// uplinkErr reports a public uplink that could not be resolved, which needs a
-// converged underlay neighbor and is retried by the next fill rather than
-// treated as a failure; the stored row is kept. err reports every other
-// failure; each row is attempted regardless.
-func (m *Maps) FillNode(node Node, resolveUplink UplinkResolver) (written Counts, uplinkErr, err error) {
+// uplinkErr reports an uplink that could not be resolved, which needs a
+// converged neighbor and is retried by the next fill rather than treated as a
+// failure; the stored rows are kept. err reports every other failure; each row
+// is attempted regardless.
+func (m *Maps) FillNode(node Node, uplinks UplinkResolvers) (written Counts, uplinkErr, err error) {
 	if !node.Configured() {
 		return Counts{}, nil, nil
 	}
@@ -258,15 +300,36 @@ func (m *Maps) FillNode(node Node, resolveUplink UplinkResolver) (written Counts
 		}
 	}
 
-	if linkIndex, dmac, smac, err := resolveUplink(); err != nil {
-		uplinkErr = fmt.Errorf("resolve public uplink: %w", err)
-	} else if changed, err := m.PublicUplink.Update(linkIndex, dmac, smac); err != nil {
-		errs = append(errs, err)
-	} else if changed {
-		written.PublicUplink++
+	var uplinkErrs []error
+	if uplinks.Public != nil && m.PublicUplink != nil {
+		if rows, err := uplinks.Public(); err != nil {
+			uplinkErrs = append(uplinkErrs, fmt.Errorf("resolve public uplink: %w", err))
+		} else if changed, err := m.PublicUplink.UpdateRows(rows); err != nil {
+			errs = append(errs, err)
+		} else if changed {
+			written.PublicUplink++
+		}
+	}
+	if uplinks.Fabric != nil && m.FabricUplink != nil {
+		if linkIndex, dmac, smac, err := uplinks.Fabric(); err != nil {
+			uplinkErrs = append(uplinkErrs, fmt.Errorf("resolve fabric uplink: %w", err))
+			// A node with a public side and no fabric next hop drops tunnel
+			// packets rather than let them fall back to the public side.
+			if errors.Is(err, srv6.ErrNoFabricUplink) {
+				if changed, err := m.FabricUplink.SetNone(); err != nil {
+					errs = append(errs, err)
+				} else if changed {
+					written.FabricUplink++
+				}
+			}
+		} else if changed, err := m.FabricUplink.Update(linkIndex, dmac, smac); err != nil {
+			errs = append(errs, err)
+		} else if changed {
+			written.FabricUplink++
+		}
 	}
 
-	return written, uplinkErr, errors.Join(errs...)
+	return written, errors.Join(uplinkErrs...), errors.Join(errs...)
 }
 
 // fillNodeSource writes NodeSourceAddress for node into node_src_addr_table.
@@ -390,16 +453,26 @@ func (m *Maps) FillVRF(a Attachment, egress EgressConfig) (VRFRows, error) {
 }
 
 // fillShardRoutes writes a's VRF's shard routes for FillVRF exactly as CNI ADD
-// would: see installVRFEgress.
+// would: see installVRFEgress. Once no shard resolves in this pass, a VRF is
+// still tried when it has an egress_local_shard row, since its own shard
+// needs no route.
 func (m *Maps) fillShardRoutes(a Attachment, egress EgressConfig, routeExists routeExistsFn) (int, error) {
-	if m.shardsUnresolvable {
+	var shards localShardReader
+	if m.LocalShards != nil {
+		shards = m.LocalShards
+	}
+	local, err := localShardSID(shards, a.VRFTableID)
+	if err != nil {
+		return 0, fmt.Errorf("install shard egress routes: %w", err)
+	}
+	if m.shardsUnresolvable && !local.IsValid() {
 		return 0, nil
 	}
 	var groups shardGroupReader
 	if m.ShardGroups != nil {
 		groups = m.ShardGroups
 	}
-	n, err := installVRFEgress(groups, m.EgressRoute, a.VRFTableID, a.Argument, egress, routeExists)
+	n, err := installVRFEgress(groups, m.EgressRoute, a.VRFTableID, a.Argument, local, egress, routeExists)
 	if errors.Is(err, srv6.ErrNoShardResolvable) {
 		m.shardsUnresolvable = true
 	}

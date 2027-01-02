@@ -62,7 +62,7 @@ func newGraceFixture(t *testing.T) *graceFixture {
 	f.groups = NewShardGroupTable(f.store)
 	f.groups.UseNeighborGrace(f.grace)
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(sid net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		addr, _ := netip.AddrFromSlice(sid)
 		a, ok := f.answers[addr.Unmap()]
 		if !ok {

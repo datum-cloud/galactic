@@ -174,6 +174,21 @@ func TestClientPendingRelease(t *testing.T) {
 	}
 }
 
+func TestClientTokenInUse(t *testing.T) {
+	c := tlsClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"Service Unavailable","reason":"token_in_use"}`))
+	}), testPodA)
+	_, err := c.Authorize(t.Context(), "credential", "vpc")
+	if !errors.Is(err, connectip.ErrTokenInUse) {
+		t.Fatalf("Authorize = %v, want ErrTokenInUse", err)
+	}
+	if retry, ok := errors.AsType[*connectip.RetryAfterError](err); !ok || retry.After != 7*time.Second {
+		t.Fatalf("Authorize = %#v, want a RetryAfterError of 7s", err)
+	}
+}
+
 // TestClientOtherUnavailable keeps every other 503, including one from an
 // authority that sends no reason, a generic error, and waits minReleaseWait
 // for a pending release without Retry-After. Every 503 passes the

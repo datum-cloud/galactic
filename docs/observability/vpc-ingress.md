@@ -6,6 +6,13 @@ See [scraping and component ports](README.md#where-the-metrics-come-from) and [s
 ingress nodes. It runs in the ingress proxy's pod, so each sidecar exports its
 own copy of these.
 
+Most of the metrics below describe the sidecar's in-pod encapsulation, which
+runs only with `--in-pod-encapsulation`
+([configuration](../vrf/configuration.md)). Without it, the default since
+[#1487](https://github.com/datum-cloud/galactic/issues/1487), the sidecar does
+not serve the startup, sweep, datapath and node source metrics, and its
+Worker claims are reported by the `worker_*` metrics instead.
+
 | Metric                                                | Type      | Labels | Meaning                                                                                                                                              |
 | ----------------------------------------------------- | --------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `galactic_ingress_sidecar_vrf_active`                 | gauge     | none   | VRF devices the store tracks as installed, including those draining. Store state, not a kernel check                                                 |
@@ -213,8 +220,8 @@ Every sweep reads the shared eBPF datapath's generation and, when it has not
 changed, reads this sidecar's rows back from the two registration maps
 (`vrf_table`, `ifindex_vrf_table`). A changed generation, missing rows, or a
 pass that left something unapplied makes it reapply every tracked VRF and
-route. These checks do not cover every route, the TC attachment, the
-gateway's local route or the host return path, so `ok` here is not full
+route. These checks do not cover every route, the TC attachment or the
+routed link of a Worker claim, so `ok` here is not full
 datapath health.
 
 | Metric                                                                     | Type    | Labels             | Meaning                                                                                                                                   |
@@ -249,53 +256,6 @@ galactic_ingress_sidecar_datapath_check_status{status=~"missing|error"} == 1
 
 # Reapply churn by reason
 sum by (namespace, pod, reason) (increase(galactic_ingress_sidecar_datapath_reapply_total[10m]))
-```
-
-### Return-path gateway
-
-With a node name configured, the sidecar publishes one return-path gateway
-advertisement per VPC, so a backend's replies have a route back to this
-node: it resolves the VPC's gateway address, then writes a
-`BGPAdvertisement`. Either step can fail without failing the route that
-triggered it.
-
-| Metric                                                              | Type    | Labels                | Meaning                                                                                          |
-| ------------------------------------------------------------------- | ------- | --------------------- | ------------------------------------------------------------------------------------------------ |
-| `galactic_ingress_sidecar_gateway_publication_enabled`              | gauge   | none                  | 1 when the sidecar publishes return-path advertisements                                          |
-| `galactic_ingress_sidecar_gateway_address_assignment_enabled`       | gauge   | none                  | 1 when the sidecar assigns each VPC's gateway address from its own gateway prefix                |
-| `galactic_ingress_sidecar_gateway_vrfs`                             | gauge   | `state`               | Installed, non-draining VRFs by `state`: `awaiting_address`, `awaiting_publication`, `published` |
-| `galactic_ingress_sidecar_gateway_oldest_pending_timestamp_seconds` | gauge   | none                  | Unix time the longest-unpublished VRF started waiting; 0 when none waits                         |
-| `galactic_ingress_sidecar_gateway_operations_total`                 | counter | `operation`, `result` | `resolve` (`success`, `error`, `not_provisioned`), `publish` and `withdraw` (`success`, `error`) |
-
-- `published` is local publication only: the advertisement was written.
-  It does not show the route reached any BGP peer, or that the
-  advertisement still exists; nothing re-checks it after publication.
-- With publication disabled every `gateway_vrfs` series is 0, so check
-  `gateway_publication_enabled` before reading 0 as healthy. Disabled,
-  idle (enabled with no VRFs), waiting and published are all distinct.
-- With publication enabled but address assignment off, the sidecar only
-  finds an address something else provisioned, so VRFs waiting in
-  `awaiting_address` and `resolve{result="not_provisioned"}` counting up on
-  every attempt are expected there.
-- A successful withdrawal clears a VRF's published state, so a VRF
-  withdrawn for teardown that then survives, because its removal failed,
-  and whose VPC comes back is published again, like any VRF waiting.
-- A VRF waits from when it is first counted unpublished, through retries,
-  until it is published or starts draining. A failed withdrawal is counted
-  and teardown carries on; garbage collection removes the advertisement it
-  leaves. These add 13 fixed series per sidecar.
-
-```promql
-# Gateway publication pending for more than a minute, only where the sidecar
-# both publishes and assigns the address itself
-(time() - galactic_ingress_sidecar_gateway_oldest_pending_timestamp_seconds > 60)
-  and (galactic_ingress_sidecar_gateway_oldest_pending_timestamp_seconds > 0)
-  and on (namespace, pod) (galactic_ingress_sidecar_gateway_publication_enabled == 1)
-  and on (namespace, pod) (galactic_ingress_sidecar_gateway_address_assignment_enabled == 1)
-
-# Resolve and publish failures, as opposed to waiting for an address
-sum by (namespace, pod, operation) (
-  rate(galactic_ingress_sidecar_gateway_operations_total{result="error"}[10m]))
 ```
 
 ### Node source address
@@ -334,55 +294,77 @@ back.
 max_over_time(galactic_ingress_sidecar_node_source_address_status{status=~"unresolved|error"}[10m]) == 1
 ```
 
-### Host return path — `galactic_sidecar_return_*`
+### Kubernetes API connection
 
-`galactic-cni` installs the host side of each sidecar's return path: for every
-gateway address a sidecar on the node advertises, a traffic policy `infra` row
-for the pod's host interface, then a route, a permanent neighbor and a
-`vrf_table` entry that point a decapsulated reply at the sidecar's pod. The
-entry is keyed by the VPC's Argument on the node, which a host VRF for the
-same VPC also uses, so when the node has that host VRF the route goes into
-the host VRF's table (marked `proto 251`) and the entry keeps naming that
-table. Only a VPC with no host VRF on the node gets a dedicated table from
-`0xF000` up. It runs one pass each tick, and these series report it. A
-published advertisement only shows the sidecar's half; these show whether
-replies can reach the pod.
+Whether the sidecar can see backend changes. While it cannot, installed VRFs
+and routes keep forwarding and nothing is removed
+([behaviour](../vrf/configuration.md#when-the-kubernetes-api-is-unreachable)).
+Served in both modes.
 
-| Metric                                                     | Type    | Labels                | Meaning                                                                                   |
-| ---------------------------------------------------------- | ------- | --------------------- | ----------------------------------------------------------------------------------------- |
-| `galactic_sidecar_return_endpoints`                        | gauge   | `state`               | `desired` (advertised), `applied` (installed by the last pass), `pending` (not installed) |
-| `galactic_sidecar_return_reconcile_total`                  | counter | `result`              | Passes: `success`, `partial`, `waiting_identity`, `error`                                 |
-| `galactic_sidecar_return_last_completed_timestamp_seconds` | gauge   | none                  | Unix time of the last pass that listed the advertisements; 0 before the first             |
-| `galactic_sidecar_return_operations_total`                 | counter | `operation`, `result` | `install` (per endpoint), `register`, `prune`, `reap`, each `success` or `error`          |
+| Metric                                                        | Type  | Labels | Meaning                                                                                               |
+| ------------------------------------------------------------- | ----- | ------ | ----------------------------------------------------------------------------------------------------- |
+| `galactic_ingress_sidecar_api_connected`                      | gauge | none   | 1 while the sidecar can read what it watches, else 0. Checked every 15 s                              |
+| `galactic_ingress_sidecar_api_last_success_timestamp_seconds` | gauge | none   | Unix time of the last successful check; 0 before the first                                            |
+| `galactic_ingress_sidecar_api_synced`                         | gauge | none   | 1 once the sidecar has loaded its inputs since it started. Until then it programs no new VRF or route |
 
-- `applied` and `pending` partition `desired`; do not add all three. A
-  scrape reads the three counts and the timestamp from one pass.
-- `partial` means an endpoint failed to install or the prune failed. The
-  prune removes stale return routes and the `infra` rows of host interfaces
-  no advertised gateway uses.
-  `waiting_identity` means endpoints are advertised but this node's
-  `BGPRouter` has no SRv6 locator yet, so all are pending. `error` means
-  nothing could be installed: listing the advertisements, reading the node's
-  identity, or registering the node in the maps failed. A failed prune on a
-  `waiting_identity` or `error` pass shows only in `operations_total`.
-- A pass that cannot list the advertisements leaves the counts and the
-  timestamp as they were. An ageing timestamp, not a zero count, is how a
-  failing or stalled pass shows. A node with no sidecar reports a fresh
-  timestamp and 0 desired. A node without a Kubernetes client or node name
-  never runs a pass, and its timestamp stays 0.
-- `install` success means the `infra` row, route, neighbor and map entry were
-  written. It does not prove a reply reached the pod. An `install` fails,
-  before any route is written, when the annotated interface already holds a
-  tenant traffic policy row, which a stale annotation on a reused ifindex can
-  cause. These add 16 fixed series per node.
+- `api_connected` is 0 both when the API is unreachable and when it refuses the
+  sidecar, as with missing RBAC. The log line `cannot read the Kubernetes API`
+  carries the error and `unreachable`, which is `false` for a refusal. It
+  repeats every 5 minutes, and `the Kubernetes API is back` ends it.
+- `api_synced` 0 matters more than `api_connected` 0: that pod has none of the
+  VPC routes a previous pod had.
 
 ```promql
-# Return path not installed for some endpoint for 10 minutes; a fresh node
-# waiting for its SRv6 locator is pending briefly
-min_over_time(galactic_sidecar_return_endpoints{state="pending"}[10m]) > 0
+# Backend changes not seen for 10 minutes
+max_over_time(galactic_ingress_sidecar_api_connected[10m]) == 0
 
-# Return path pass stalled (passes run every 30s)
-time() - galactic_sidecar_return_last_completed_timestamp_seconds > 300
+# Running without having loaded any backend: VPC traffic through this proxy fails
+max_over_time(galactic_ingress_sidecar_api_synced[5m]) == 0
+```
+
+### Worker claims
+
+The sidecar holds one `socket` claim per VPC with Galactic Worker on its node.
+A VPC has a claim when the proxy has an attachment in it and the VPC has at
+least one backend. These series show whether Worker serves each claim and how
+it resolved the backends. See the
+[contract](../worker/contract.md#envoy-and-the-galactic-vrf-sidecar).
+
+| Metric                                                   | Type    | Labels                          | Meaning                                                                                                                                                      |
+| -------------------------------------------------------- | ------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `galactic_ingress_sidecar_worker_connected`              | gauge   | none                            | 1 while a Worker session is open, else 0                                                                                                                     |
+| `galactic_ingress_sidecar_worker_capability`             | gauge   | `capability`, `state`, `reason` | 1 for each capability Worker reported at the start of the session. `state` is `available` or `unavailable`; `reason` is Worker's, such as `ModuleNotRunning` |
+| `galactic_ingress_sidecar_worker_claims`                 | gauge   | `state`, `reason`               | Claims by `state`: `ready`, `pending`, `refused` or `unconfigured`, with Worker's `reason`                                                                   |
+| `galactic_ingress_sidecar_worker_destinations`           | gauge   | `mode`                          | Backends by how Worker resolved them: `local`, `fabric` or `unresolved`                                                                                      |
+| `galactic_ingress_sidecar_worker_claim_operations_total` | counter | `operation`, `outcome`          | Claim calls by `operation` (`request`, `update`, `release`) and `outcome`: `success`, or the reason Worker gave for refusing the call                        |
+
+- `refused` with `ClaimHeldByAnotherPod` is expected while the proxy's
+  previous pod runs. The old sidecar releases its claims on `SIGTERM`, so it
+  clears at once on a normal replacement; otherwise it clears when the old pod
+  is gone. The sidecar retries each sweep, and a new pod is not ready meanwhile.
+- `unconfigured` with `PodEndNotConfigured` means Worker created the routed
+  link but the sidecar has not configured its pod end yet. `VRFMissing` means
+  the VPC's VRF is not there.
+- The sidecar needs `local.socket`, and `fabric.srv6` for backends on other
+  nodes. Check `worker_capability` for an `unavailable` state first.
+- `unresolved` backends get no route until Worker resolves them.
+- `refused` on a claim that served before leaves its last accepted backends
+  serving; changes to that VPC's backends wait until Worker accepts them.
+- `/readyz` (port 9183) does not follow these metrics. A new pod waits until each
+  VPC's claim is configured or refused, for 30 seconds at most, and then
+  [stays ready](../vrf/configuration.md#readiness). So a claim that fails shows
+  here only: check this metric during a rollout.
+
+```promql
+# A claim refused or not yet configured for more than 5 minutes
+sum by (namespace, pod, state, reason) (
+  min_over_time(galactic_ingress_sidecar_worker_claims{state=~"refused|unconfigured"}[5m])) > 0
+
+# No Worker session
+galactic_ingress_sidecar_worker_connected == 0
+
+# Backends Worker could not resolve
+galactic_ingress_sidecar_worker_destinations{mode="unresolved"} > 0
 ```
 
 ### Backend EndpointSlice repair — `galactic_endpointslice_repair_*`

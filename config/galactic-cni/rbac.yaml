@@ -9,9 +9,18 @@ rules:
     verbs: ["get", "list"]
   - apiGroups: ["galactic.datumapis.com"]
     resources:
-      - bgpadvertisements
       - bgpvrfinstances
     verbs: ["get", "list", "create", "update", "patch", "delete"]
+  # bgpadvertisements: CNI ADD, DEL and repair write them. galactic-cni run's
+  # tenant source-block check also watches them, since the block an attachment
+  # owns is the IPv6 prefix its advertisement carries, and patches an
+  # annotation saying whether the check covers the attachment. The rule is
+  # separate from bgpvrfinstances above so that one does not gain a watch it
+  # never uses. See internal/installer/tenantsrc.go.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - bgpadvertisements
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # egressshards (read only): in hashed egress mode, galactic-cni run spreads
   # tenant egress across every EgressShard in the cluster and watches them for
   # membership and drain changes. See internal/installer/egressgroup.go.
@@ -19,13 +28,33 @@ rules:
     resources:
       - egressshards
     verbs: ["get", "list", "watch"]
-  # vpcattachments (list only): galactic-cni run's stale tap reclaim keeps
-  # every tap whose (VPC, attachment) identity a VPCAttachment still carries.
-  # See internal/installer/staletaps.go.
+  # egressshards/status (patch only): dedicated egress placement records on the
+  # node's own EgressShard, in its NodeClassesServed condition, whether the
+  # shard translates every class the node routes. The write is a server-side
+  # apply, which is a patch. See internal/installer/exitplacement.go.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - egressshards/status
+    verbs: ["patch"]
+  # vpcattachments (read only): galactic-cni run's stale tap reclaim keeps
+  # every tap whose (VPC, attachment) identity a VPCAttachment still carries
+  # (list; see internal/installer/staletaps.go), and dedicated egress
+  # placement watches them to find the block of each workload that holds an
+  # exit rule (list and watch; see internal/installer/exitplacement.go), and
+  # the tenant source-block check watches them to tell which attachment an
+  # exit rule names (see internal/installer/tenantrules.go).
   - apiGroups: ["galactic.datumapis.com"]
     resources:
       - vpcattachments
-    verbs: ["list"]
+    verbs: ["list", "watch"]
+  # egressexitrules (list and watch only): dedicated egress placement pins
+  # each workload that holds a rule to one shard. It reads the rules and never
+  # writes them or their status. The tenant source-block check also watches
+  # them, so a rule appearing or going runs a source-check pass.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - egressexitrules
+    verbs: ["list", "watch"]
   - apiGroups: ["k8s.cni.cncf.io"]
     resources:
       - network-attachment-definitions
@@ -55,7 +84,6 @@ rules:
     resources:
       - pods
     verbs: ["get", "list"]
-
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

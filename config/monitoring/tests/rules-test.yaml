@@ -400,6 +400,37 @@ tests:
                 these routes, so other sites lose their routes to this node's locators and NAT shards. The agent's
                 MappedNextHopReset events on the pod show each reset.
 
+  # An unbound session that lasts 15m fires; one a reset binds inside that
+  # does not.
+  - interval: 30s
+    input_series:
+      - series: 'fabric_router_bgp_unbound_session{job="fabric-config-agent",node="edge-1",peer="2001:db8:1:11::1"}'
+        values: "1x40"
+      - series: 'fabric_router_bgp_unbound_session{job="fabric-config-agent",node="edge-1",peer="192.0.2.1"}'
+        values: "1x2 0x38"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: FabricBGPUnboundSession
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: FabricBGPUnboundSession
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: galactic
+              team: connect
+              job: fabric-config-agent
+              node: edge-1
+              peer: "2001:db8:1:11::1"
+            exp_annotations:
+              summary: "edge-1's session to 2001:db8:1:11::1 is bound to no interface"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpunboundsession"
+              description: >-
+                fabric-router on edge-1 has held its session to the directly connected peer 2001:db8:1:11::1
+                bound to no interface (FRR's non shared network) for 15 minutes, despite the agent's resets. The
+                session accepts no routes from the peer, so this node loses every route it learns there. The
+                agent's UnboundSessionReset events on the pod show each reset.
+
   # Uninstalled routes for 10m fire; zero does not; an unreachable agent does.
   - interval: 30s
     input_series:
@@ -2551,8 +2582,8 @@ tests:
               runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapicleanupbacklog"
               description: >-
                 More than 50 FabricQuery objects in this cell have been past their expiration plus retention and
-                cleanup grace for an hour. Neither Karmada nor the fabric-api-janitor CronJob is deleting them;
-                check the CronJob's recent jobs and the federation's deletion propagation.
+                cleanup grace for an hour. Neither Karmada nor the fabric-api gateway's garbage collector is deleting them;
+                check the gateway's logs for delete errors and the federation's deletion propagation.
 
   # A certificate within 4h of expiry fires; a fresh one does not. Times are
   # seconds since promtool's epoch.
@@ -3067,6 +3098,31 @@ tests:
                 longer programs or releases attachments in them. Its scope-ownership health check fails, so the
                 kubelet restarts it; this alert means the restart has not resolved it.
 
+  # Worker-owned scopes that persist fire; ones that clear do not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_edge_foundation_scopes_worker_owned{job="galactic-edge",node="edge-1"}'
+        values: "0x2 1x30"
+      - series: 'galactic_edge_foundation_scopes_worker_owned{job="galactic-edge",node="edge-2"}'
+        values: "0x2 1x4 0x26"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticEdgeWorkerOwnedScopes
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: galactic-edge
+              node: edge-1
+            exp_annotations:
+              summary: "galactic-edge on edge-1 runs without --worker-socket beside 1 Worker-owned scopes"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgeworkerownedscopes"
+              description: >-
+                Galactic Worker owns 1 VPC scopes on edge-1, but galactic-edge runs without
+                --worker-socket, so attachments in them stay unprogrammed. The pod reports NotReady and is not
+                restarted; compose config/galactic-edge/worker on that node.
+
   # Cleanup failing in every window fires; a single failed pass does not.
   - interval: 30s
     input_series:
@@ -3403,6 +3459,283 @@ tests:
                 backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
                 them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
 
+  # A pod whose admission slots stay full fires, though it carries few
+  # tunnels. One that refused a burst after a rollout does not, and neither
+  # does one that refuses only at one credential's own caps, which count as
+  # limited alone.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_connectip_cap_refusals_total{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",reason="admissions"}'
+        values: "0+3x60"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "4x60"
+      - series: 'galactic_connectip_cap_refusals_total{job="masque-provider",namespace="masque-system",pod="masque-b",node="edge-b",reason="sessions"}'
+        values: "0 40 60 60x57"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-c",node="edge-c",transport="h3",outcome="limited"}'
+        values: "0+5x60"
+      - series: 'galactic_connectip_cap_refusals_total{job="masque-provider",namespace="masque-system",pod="masque-c",node="edge-c",reason="sessions"}'
+        values: "0x60"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticMasqueTurnsClientsAway
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GalacticMasqueTurnsClientsAway
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-a
+              node: edge-a
+            exp_annotations:
+              summary: "MASQUE provider masque-a turns clients away"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueturnsclientsaway"
+              description: >-
+                masque-a has refused requests in every 5-minute window for 15 minutes because the whole pod is
+                at a cap: its sessions, its admissions or its path probes. The reason label of
+                galactic_connectip_cap_refusals_total tells which.
+
+  # A pod at its own workload limit fires while a refused workload keeps
+  # asking. One that refused a burst does not, nor does a project at its own
+  # limit.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_masque_workload_identity_sessions_refused_total{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",reason="full"}'
+        values: "0+1x60"
+      - series: 'galactic_masque_workload_identity_sessions_refused_total{job="masque-provider",namespace="masque-system",pod="masque-b",node="edge-b",reason="full"}'
+        values: "0 5 5x58"
+      - series: 'galactic_masque_workload_identity_sessions_refused_total{job="masque-provider",namespace="masque-system",pod="masque-c",node="edge-c",reason="tenant_full"}'
+        values: "0+1x60"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticMasqueWorkloadsFull
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GalacticMasqueWorkloadsFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-a
+              node: edge-a
+            exp_annotations:
+              summary: "MASQUE provider masque-a turns workloads away"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueworkloadsfull"
+              description: >-
+                masque-a has refused workloads with a valid token in every 5-minute window for 15 minutes
+                because it already admits as many as --max-workload-sessions allows, over all projects.
+
+  # A pod with 49 requests over both transports fires after 15 minutes. One
+  # with 48, and one that is full for 10 minutes during a rollout, do not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "40x60"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",transport="h2"}'
+        values: "9x60"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "48x60"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-c",node="edge-c",transport="h3"}'
+        values: "32x10 64x19 32x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticMasqueNearlyFull
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: GalacticMasqueNearlyFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-a
+              node: edge-a
+            exp_annotations:
+              summary: "MASQUE provider masque-a has few places left"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquenearlyfull"
+              description: >-
+                masque-a has carried more than 48 requests, now 49, for 15 minutes, of
+                the 64 it has places for. When it is full, a client that changes networks is refused until its old
+                connection ends, and so is every new one.
+
+  # Two pods with 49 requests together would have few places left without one
+  # of them (cell-a), also when one has carried nothing yet and so has no
+  # tunnel series (cell-b). Two with 48 would not (cell-c), nor three with 50
+  # when one has carried nothing (cell-d). Two with 40 stay quiet right through
+  # a rollout that fills one at a time (cell-e). A single pod has no others
+  # (cell-f). A pod without its Lease serves nobody, so it is no other
+  # (cell-g), and what it still carries does not count (cell-h).
+  - interval: 1m
+    input_series:
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-a",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "25x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-a",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-a",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "24x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-a",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-b",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "49x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-b",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-b",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-c",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "24x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-c",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-c",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "24x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-c",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "25x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "25x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-c",node="edge-c"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "20x60 stale"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x60 stale"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "20x60 40x5 stale"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x66 stale"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-c",node="edge-c",transport="h3"}'
+        values: "_x64 40x133"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-c",node="edge-c"}'
+        values: "_x61 1x136"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-d",node="edge-d"}'
+        values: "_x67 1x130"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-f",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "60x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-f",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "25x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "24x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-c",node="edge-c"}'
+        values: "0x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "20x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "20x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-c",node="edge-c",transport="h3"}'
+        values: "20x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-c",node="edge-c"}'
+        values: "0x200"
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: GalacticMasqueUpdateWontFit
+        exp_alerts: []
+      - eval_time: 3h
+        alertname: GalacticMasqueUpdateWontFit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cluster: cell-a
+            exp_annotations:
+              summary: "Without one MASQUE provider pod, the others would have few places left"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueupdatewontfit"
+              description: >-
+                The MASQUE provider pods carry 49 requests together. A rollout stops one pod at a time, and the
+                others would then have fewer than 16 of their 64 places free on average. Add a pod before the next one.
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cluster: cell-b
+            exp_annotations:
+              summary: "Without one MASQUE provider pod, the others would have few places left"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueupdatewontfit"
+              description: >-
+                The MASQUE provider pods carry 49 requests together. A rollout stops one pod at a time, and the
+                others would then have fewer than 16 of their 64 places free on average. Add a pod before the next one.
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cluster: cell-g
+            exp_annotations:
+              summary: "Without one MASQUE provider pod, the others would have few places left"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueupdatewontfit"
+              description: >-
+                The MASQUE provider pods carry 49 requests together. A rollout stops one pod at a time, and the
+                others would then have fewer than 16 of their 64 places free on average. Add a pod before the next one.
+
+  # A workload that keeps asking at its limit, or that comes back while its
+  # earlier session holds its token, is not a provider failure, so masque-j
+  # and masque-l do not fire, though masque-l sees little else. Nor do nine
+  # failures beside many such refusals, on masque-m. The refusals stay out of
+  # the total too, so they cannot hide masque-k's one-in-three failures.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-j",node="edge-j",transport="h3",outcome="limited"}'
+        values: "0+5x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-j",node="edge-j",transport="h3",outcome="accepted"}'
+        values: "0+1x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-l",node="edge-l",transport="h3",outcome="token_in_use"}'
+        values: "0x10 10x50"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-l",node="edge-l",transport="h3",outcome="accepted"}'
+        values: "0x5 1x55"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-m",node="edge-m",transport="h3",outcome="unavailable"}'
+        values: "0 9 9x59"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-m",node="edge-m",transport="h3",outcome="token_in_use"}'
+        values: "0+10x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-k",node="edge-k",transport="h3",outcome="limited"}'
+        values: "0+10x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-k",node="edge-k",transport="h3",outcome="token_in_use"}'
+        values: "0+10x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-k",node="edge-k",transport="h3",outcome="unavailable"}'
+        values: "0+1x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-k",node="edge-k",transport="h3",outcome="accepted"}'
+        values: "0+2x60"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: GalacticMasqueRequestsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-k
+              node: edge-k
+            exp_annotations:
+              summary: "MASQUE provider masque-k fails a large share of CONNECT-IP requests"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquerequestsfailing"
+              description: >-
+                33.33% of the CONNECT-IP requests masque-k answered in the last 30
+                minutes failed on the provider's side: refused as unavailable or backend_unavailable, or ended by a
+                backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
+                them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
+
   # A connector reconnecting in a loop, refused as release_pending while its
   # previous authorization is released, is not a provider failure, so
   # masque-f does not fire. Those refusals stay out of the total too, so they
@@ -3652,6 +3985,70 @@ tests:
               description: >-
                 Prometheus cannot scrape masque-provider on masque-a, so the other MASQUE alerts cannot fire
                 for it.
+
+  # Full refusals in every 5m window for 15m fire once per cell, however
+  # many replicas count them. A single refusal, refusals for other reasons
+  # and a ledger refused once and then recovered do not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_masque_authority_ledger_refusals_total{job="masque-authority",namespace="masque-system",pod="authority-a",node="edge-a",cell="cell-1",reason="full"}'
+        values: "0+15x80"
+      - series: 'galactic_masque_authority_ledger_refusals_total{job="masque-authority",namespace="masque-system",pod="authority-b",node="edge-b",cell="cell-1",reason="full"}'
+        values: "0+15x80"
+      - series: 'galactic_masque_authority_ledger_refusals_total{job="masque-authority",namespace="masque-system",pod="authority-c",node="edge-c",cell="cell-2",reason="full"}'
+        values: "0 1x80"
+      - series: 'galactic_masque_authority_ledger_refusals_total{job="masque-authority",namespace="masque-system",pod="authority-c",node="edge-c",cell="cell-2",reason="missing"}'
+        values: "0+15x80"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticMasqueLedgerFull
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: GalacticMasqueLedgerFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cell: cell-1
+            exp_annotations:
+              summary: "A MASQUE allocation ledger in cell cell-1 is full"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueledgerfull"
+              description: >-
+                The MASQUE grant authority in cell cell-1 has refused new connector allocations for 15
+                minutes because a VPC's allocation ledger is full. Keys of that VPC that need a new /96 report
+                Ready False with reason AllocationFailed; allocations the ledger already holds keep working. The
+                limit counts retired entries, and only recreating the ledger on fresh /80s frees space.
+
+  # A cell at 90% for an hour fires; one at 89% does not, nor does one that
+  # reached 90% only 30 minutes ago.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_masque_authority_ledger_fill_ratio{job="masque-authority",namespace="masque-system",pod="authority-a",node="edge-a",cell="cell-1"}'
+        values: "0.9x130"
+      - series: 'galactic_masque_authority_ledger_fill_ratio{job="masque-authority",namespace="masque-system",pod="authority-b",node="edge-b",cell="cell-2"}'
+        values: "0.89x130"
+      - series: 'galactic_masque_authority_ledger_fill_ratio{job="masque-authority",namespace="masque-system",pod="authority-c",node="edge-c",cell="cell-3"}'
+        values: "0.5x60 0.95x70"
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: GalacticMasqueLedgerNearlyFull
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: GalacticMasqueLedgerNearlyFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cell: cell-1
+            exp_annotations:
+              summary: "A MASQUE allocation ledger in cell cell-1 is 90% full"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueledgernearlyfull"
+              description: >-
+                The fullest MASQUE allocation ledger in cell cell-1 holds 90%
+                of its entry limit, retired entries included. When it is full, new keys and connectors of that VPC
+                are refused with AllocationFailed. No entry is ever freed, so plan the recovery before then.
 
   # An interface unprogrammed for 10m fires once, however many replicas
   # export it; one unprogrammed for 5m does not.
@@ -3911,4 +4308,113 @@ tests:
     alert_rule_test:
       - eval_time: 290m
         alertname: FabricBGPSessionDown
+        exp_alerts: []
+
+  # Dedicated egress fallback: silent at a zero rate, fires on a rate that
+  # holds for 30 minutes, clears when the counter stops rising.
+  - interval: 1m
+    input_series:
+      - series: 'galactic_nat_exit_events_total{job="galactic-nat",node="dfw-worker2",event="fallback_shared"}'
+        values: "0+60x50 3000x60"
+      - series: 'galactic_nat_exit_events_total{job="galactic-nat",node="dfw-worker2",event="admitted"}'
+        values: "0+600x110"
+      - series: 'galactic_nat_exit_events_total{job="galactic-nat",node="sjc-worker2",event="fallback_shared"}'
+        values: "7x110"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GalacticNatDedicatedFallbackShared
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: GalacticNatDedicatedFallbackShared
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              node: dfw-worker2
+            exp_annotations:
+              summary: "Tenants with a dedicated egress rule leave from the shared address on dfw-worker2"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatdedicatedfallbackshared"
+              description: >-
+                The egress shard on dfw-worker2 has counted packets of new flows leaving from the shared
+                address because their selected address is in no entry of their rule, at 1 packets/s
+                for 30 minutes. The count covers the whole shard, not one rule, and leaves out workloads
+                with no rule and rules not in effect.
+      - eval_time: 100m
+        alertname: GalacticNatDedicatedFallbackShared
+        exp_alerts: []
+
+  # Session budget: fires at 80% held for 15 minutes, clears below it, and a
+  # rule with no budget does not divide by zero.
+  - interval: 1m
+    input_series:
+      - series: 'galactic_nat_exit_rule_sessions{job="galactic-nat",node="dfw-worker2",rule="3"}'
+        values: "85x40 50x40"
+      - series: 'galactic_nat_exit_rule_session_budget{job="galactic-nat",node="dfw-worker2",rule="3"}'
+        values: "100x80"
+      - series: 'galactic_nat_exit_rule_sessions{job="galactic-nat",node="dfw-worker2",rule="4"}'
+        values: "79x80"
+      - series: 'galactic_nat_exit_rule_session_budget{job="galactic-nat",node="dfw-worker2",rule="4"}'
+        values: "100x80"
+      - series: 'galactic_nat_exit_rule_sessions{job="galactic-nat",node="dfw-worker2",rule="5"}'
+        values: "5x80"
+      - series: 'galactic_nat_exit_rule_session_budget{job="galactic-nat",node="dfw-worker2",rule="5"}'
+        values: "0x80"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GalacticNatExitRuleNearBudget
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GalacticNatExitRuleNearBudget
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: galactic-nat
+              node: dfw-worker2
+              rule: "3"
+            exp_annotations:
+              summary: "A dedicated egress rule on dfw-worker2 holds 85% of its session budget"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatexitrulenearbudget"
+              description: >-
+                The dedicated egress rule in slot 3 on dfw-worker2 has held at least 80% of
+                its session budget for 15 minutes. At the budget it refuses its own new dedicated sessions.
+                The slot is the datapath's, not the rule name.
+      - eval_time: 60m
+        alertname: GalacticNatExitRuleNearBudget
+        exp_alerts: []
+
+  # Budget refusals: fires on a rising budget counter for one rule, stays
+  # silent for a flat one and for table_full refusals.
+  - interval: 1m
+    input_series:
+      - series: 'galactic_nat_exit_rule_refused_total{job="galactic-nat",node="dfw-worker2",rule="3",reason="budget"}'
+        values: "0+6x30 180x30"
+      - series: 'galactic_nat_exit_rule_refused_total{job="galactic-nat",node="dfw-worker2",rule="4",reason="budget"}'
+        values: "12x60"
+      - series: 'galactic_nat_exit_rule_refused_total{job="galactic-nat",node="dfw-worker2",rule="5",reason="table_full"}'
+        values: "0+6x60"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GalacticNatExitRuleRefusing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GalacticNatExitRuleRefusing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              node: dfw-worker2
+              rule: "3"
+            exp_annotations:
+              summary: "A dedicated egress rule on dfw-worker2 refuses new sessions at its budget"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatexitrulerefusing"
+              description: >-
+                The dedicated egress rule in slot 3 on dfw-worker2 has refused new sessions
+                at its budget for 10 minutes. Those flows get no dedicated
+                session. The slot is the datapath's, not the rule name.
+      - eval_time: 55m
+        alertname: GalacticNatExitRuleRefusing
         exp_alerts: []

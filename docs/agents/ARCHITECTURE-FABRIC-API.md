@@ -42,10 +42,6 @@ See [`cmd/fabric-api/gateway.go` — `fabric-api gateway`](../fabric-api/archite
 
 See [`cmd/fabric-api/certsync.go` — `fabric-api certsync`](../fabric-api/architecture.md).
 
-<a id="cmdfabric-apijanitorgo--fabric-api-janitor"></a>
-
-See [`cmd/fabric-api/janitor.go` — `fabric-api janitor`](../fabric-api/architecture.md).
-
 <a id="cmdfabric-apiquerygo--fabric-api-query"></a>
 
 See [`cmd/fabric-api/query.go` — `fabric-api query`](../fabric-api/architecture.md).

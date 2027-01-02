@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,8 +38,12 @@ type Observed struct {
 	RoutePrefix netip.Prefix
 	// Route is the EdgeRoute for RoutePrefix in the gVPC, if any.
 	Route *galacticv1alpha1.EdgeRoute
-	// Peers are a Translated link's peers.
+	// Peers are a Translated link's current peers: those the reconciler
+	// has not deleted for absence.
 	Peers []galacticv1alpha1.ExternalTailnetPeer
+	// PeersExpireIn is how long until the first of Peers expires, or zero
+	// when none will.
+	PeersExpireIn time.Duration
 	// Attachments are the provider's attachments to the EdgeService.
 	Attachments []galacticv1alpha1.EdgeAttachment
 }

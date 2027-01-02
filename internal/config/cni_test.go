@@ -5,6 +5,9 @@
 package config
 
 import (
+	"maps"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,6 +329,21 @@ func TestParseEgressGroupConfig(t *testing.T) {
 			env:  map[string]string{EnvCNIEgressPinIdle: "0m"},
 			want: EgressGroupConfig{Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: 0, MinActive: 1},
 		},
+		{
+			name: "PreferLocalOn",
+			env:  map[string]string{EnvCNIEgressMode: "hashed", EnvCNIEgressPreferLocal: "true"},
+			want: EgressGroupConfig{
+				Mode: EgressModeHashed, Hash: EgressHashSource, PinIdle: DefaultEgressPinIdle, PreferLocal: true, MinActive: 1,
+			},
+		},
+		{
+			name: "PreferLocalOff",
+			env:  map[string]string{EnvCNIEgressPreferLocal: testBoolFalse},
+			want: EgressGroupConfig{
+				Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: DefaultEgressPinIdle, MinActive: 1,
+			},
+		},
+		{name: "BadPreferLocalFails", env: map[string]string{EnvCNIEgressPreferLocal: "local"}, wantErr: true},
 		{name: "UnknownModeFails", env: map[string]string{EnvCNIEgressMode: "anycast"}, wantErr: true},
 		{name: "UnknownHashFails", env: map[string]string{EnvCNIEgressHash: "5tuple"}, wantErr: true},
 		{name: "BadPinIdleFails", env: map[string]string{EnvCNIEgressPinIdle: "forever"}, wantErr: true},
@@ -341,6 +359,228 @@ func TestParseEgressGroupConfig(t *testing.T) {
 			}
 			if !tt.wantErr && got != tt.want {
 				t.Errorf("ParseEgressGroupConfig() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+const (
+	testNodeA = "node-a"
+	testNodeB = "node-b"
+)
+
+func TestParseEgressShardSIDsByNode(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    map[string]string
+		wantErr string
+	}{
+		{
+			name: "semicolons, newlines and blank entries",
+			raw:  " node-a = 2001:db8:a::, 2001:db8:b:: ;\nnode-b=2001:db8:b::,2001:db8:a::\n\n",
+			want: map[string]string{
+				testNodeA: "2001:db8:a::,2001:db8:b::",
+				testNodeB: "2001:db8:b::,2001:db8:a::",
+			},
+		},
+		{name: "empty", raw: "", want: map[string]string{}},
+		{name: "no equals", raw: testNodeA, wantErr: "is not node=sid"},
+		{name: "empty node", raw: "=2001:db8:a::", wantErr: "is not node=sid"},
+		{name: "node twice", raw: "node-a=2001:db8:a::;node-a=2001:db8:b::", wantErr: `lists node "node-a" twice`},
+		{name: "no SIDs", raw: "node-a= , ", wantErr: `node "node-a" names no shard SIDs`},
+		{name: "invalid SID", raw: "node-a=2001:db8:a::,not-an-ip", wantErr: `invalid egress shard SID "not-an-ip"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseEgressShardSIDsByNode(tc.raw)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseEgressShardSIDsByNode(%q) error = %v, want one containing %q", tc.raw, err, tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), EnvCNIEgressShardSIDsByNode) {
+					t.Errorf("error %q does not name %s", err, EnvCNIEgressShardSIDsByNode)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseEgressShardSIDsByNode(%q) error = %v", tc.raw, err)
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("ParseEgressShardSIDsByNode(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveEgressShardSIDs(t *testing.T) {
+	const shared = "2001:db8:a::,2001:db8:b::"
+	tests := []struct {
+		name    string
+		env     map[string]string
+		node    string
+		want    string
+		wantOwn bool
+		wantErr bool
+	}{
+		{name: "nothing set", node: testNodeA},
+		{name: "shared only", env: map[string]string{EnvCNIEgressShardSIDs: shared}, node: testNodeA, want: shared},
+		{
+			name: "node entry replaces the shared list",
+			env: map[string]string{
+				EnvCNIEgressShardSIDs:       shared,
+				EnvCNIEgressShardSIDsByNode: "node-b=2001:db8:b::,2001:db8:a::",
+			},
+			node: testNodeB, want: "2001:db8:b::,2001:db8:a::", wantOwn: true,
+		},
+		{
+			name: "node without an entry keeps the shared list",
+			env: map[string]string{
+				EnvCNIEgressShardSIDs:       shared,
+				EnvCNIEgressShardSIDsByNode: "node-b=2001:db8:b::,2001:db8:a::",
+			},
+			node: testNodeA, want: shared,
+		},
+		{
+			name: "node entry without a shared list",
+			env:  map[string]string{EnvCNIEgressShardSIDsByNode: "node-a=2001:db8:a::"},
+			node: testNodeA, want: "2001:db8:a::", wantOwn: true,
+		},
+		{
+			name:    "malformed entry fails even for another node",
+			env:     map[string]string{EnvCNIEgressShardSIDs: shared, EnvCNIEgressShardSIDsByNode: "node-b=bogus"},
+			node:    testNodeA,
+			wantErr: true,
+		},
+		{
+			name:    "unknown node name",
+			env:     map[string]string{EnvCNIEgressShardSIDsByNode: "node-a=2001:db8:a::"},
+			wantErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, own, err := ResolveEgressShardSIDs(func(k string) string { return tc.env[k] }, tc.node)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ResolveEgressShardSIDs() = %q, want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveEgressShardSIDs() error = %v", err)
+			}
+			if got != tc.want || own != tc.wantOwn {
+				t.Errorf("ResolveEgressShardSIDs() = %q, own %v; want %q, own %v", got, own, tc.want, tc.wantOwn)
+			}
+		})
+	}
+}
+
+// NAT64 prefixes of two sites, for the per-node list tests.
+const (
+	natSiteA = "2001:db8:a:4000::/96"
+	natSiteB = "2001:db8:b:4000::/96"
+)
+
+func TestParseNAT64PrefixesByNode(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    map[string]string
+		wantErr string
+	}{
+		{name: "one node", raw: "node-a=" + natSiteA, want: map[string]string{testNodeA: natSiteA}},
+		{
+			name: "two nodes and a list, newline separated with blanks",
+			raw:  "node-a=" + natSiteA + ",64:ff9b::/96;\n\nnode-b = " + natSiteB + "\n",
+			want: map[string]string{
+				testNodeA: natSiteA + ",64:ff9b::/96",
+				testNodeB: natSiteB,
+			},
+		},
+		{
+			name: "host bits masked", raw: "node-a=2001:db8:a:4000::1/96",
+			want: map[string]string{testNodeA: natSiteA},
+		},
+		{name: "no equals", raw: testNodeA, wantErr: "is not node=prefix"},
+		{name: "empty node", raw: "=" + natSiteA, wantErr: "is not node=prefix"},
+		{name: "node twice", raw: "node-a=" + natSiteA + ";node-a=" + natSiteB, wantErr: "twice"},
+		{name: "no prefixes", raw: "node-a=", wantErr: "names no prefixes"},
+		{name: "not a /96", raw: "node-a=2001:db8::/64", wantErr: "must be a /96"},
+		{name: "not an address", raw: "node-a=bogus", wantErr: `node "node-a"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseNAT64PrefixesByNode(tc.raw)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseNAT64PrefixesByNode(%q) error = %v, want one containing %q", tc.raw, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseNAT64PrefixesByNode(%q) error = %v", tc.raw, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("ParseNAT64PrefixesByNode(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+// A node with an entry builds its classes from it; a node without one keeps the
+// cell-wide list.
+func TestResolveNAT64Prefix(t *testing.T) {
+	const cell = natSiteA
+	byNode := "node-b=" + natSiteB
+	tests := []struct {
+		name    string
+		env     map[string]string
+		node    string
+		want    string
+		wantOwn bool
+		wantErr bool
+	}{
+		{name: "nothing set", node: testNodeA},
+		{name: "cell value only", env: map[string]string{EnvCNINAT64Prefix: cell}, node: testNodeA, want: cell},
+		{
+			name: "node entry replaces the cell value",
+			env:  map[string]string{EnvCNINAT64Prefix: cell, EnvCNINAT64PrefixByNode: byNode},
+			node: testNodeB, want: natSiteB, wantOwn: true,
+		},
+		{
+			name: "node without an entry keeps the cell value",
+			env:  map[string]string{EnvCNINAT64Prefix: cell, EnvCNINAT64PrefixByNode: byNode},
+			node: testNodeA, want: cell,
+		},
+		{
+			name: "node entry without a cell value",
+			env:  map[string]string{EnvCNINAT64PrefixByNode: byNode},
+			node: testNodeB, want: natSiteB, wantOwn: true,
+		},
+		{
+			name:    "malformed entry fails even for another node",
+			env:     map[string]string{EnvCNINAT64Prefix: cell, EnvCNINAT64PrefixByNode: "node-b=bogus"},
+			node:    testNodeA,
+			wantErr: true,
+		},
+		{name: "unknown node name", env: map[string]string{EnvCNINAT64PrefixByNode: byNode}, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, own, err := ResolveNAT64Prefix(func(k string) string { return tc.env[k] }, tc.node)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ResolveNAT64Prefix() = %q, want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveNAT64Prefix() error = %v", err)
+			}
+			if got != tc.want || own != tc.wantOwn {
+				t.Errorf("ResolveNAT64Prefix() = %q, own %v; want %q, own %v", got, own, tc.want, tc.wantOwn)
 			}
 		})
 	}

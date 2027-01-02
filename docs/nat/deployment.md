@@ -99,11 +99,15 @@ Drop reasons currently defined (`internal/plumbing/ebpf/natprog/dropreason.go`):
 | `nat64_non_global_dest`                                                            | A tenant packet, Echo included, to a NAT64 address whose embedded IPv4 address is not globally reachable (RFC 6890 special-purpose, multicast or reserved).                                                                                     |
 | `nat66_icmp_malformed`                                                             | An ICMPv6 message, or the packet an ICMPv6 error quotes, too short to parse.                                                                                                                                                                    |
 | `nat66_icmp_no_conn`                                                               | An Echo Reply, or an ICMPv6 error, that matched no live session.                                                                                                                                                                                |
-| `icmp_untranslatable`                                                              | A well-formed ICMP message the shard has no translation for: an ICMP type it does not handle, an ICMPv4 error RFC 7915 says to drop, a tenant sending anything but an Echo Request, or an error quoting a packet the shard could not have sent. |
+| `icmp_untranslatable`                                                              | A well-formed ICMP message the shard has no translation for: an ICMP type it does not handle, an ICMPv4 error RFC 7915 says to drop, a non-Echo, non-error ICMPv6 from a tenant, or an error quoting a packet the shard could not have sent.    |
 | `icmp_unsolicited`                                                                 | An Echo Request addressed to a masquerade address itself, with the echo responder off.                                                                                                                                                          |
 | `nat64_icmp_malformed`                                                             | An ICMPv4 message, or the packet an ICMPv4 error quotes, too short to parse; or a tenant's ICMPv6 bound for a NAT64 address that is.                                                                                                            |
 | `nat64_icmp_no_conn`                                                               | An ICMPv4 Echo Reply, or an ICMPv4 error, that matched no live session.                                                                                                                                                                         |
 | `icmp_rate_limited`                                                                | A reply the echo responder would have sent, refused by the per-CPU token bucket.                                                                                                                                                                |
+| `icmp_xlate_rate_limited`                                                          | A translated ICMP error, in either direction, refused because its VM used up its per-VM token bucket. Other VMs are not affected.                                                                                                               |
+| `exit_budget`                                                                      | A dedicated egress session refused because its rule already holds its budget of sessions. Only that rule's new sessions are refused.                                                                                                            |
+| `exit_table_full`                                                                  | A dedicated egress session refused because the dedicated session table has no room, whichever rule it belongs to.                                                                                                                               |
+| `exit_suspended`                                                                   | A flow that selects a suspended dedicated exit address, or a packet addressed to one; the operator cut the address off.                                                                                                                         |
 | `fib_no_neigh`, `fib_unreachable`, `fib_frag_needed`, `fib_lookup_failed`          | The shard translated a packet and could not resolve where to send it. A return packet whose next hop has no neighbor entry goes to the kernel instead and counts in `galactic_nat_neigh_fallbacks_total`.                                       |
 | `adjust_head_failed`, `hop_limit_exceeded`, `no_egress_ifindex`, `redirect_failed` | The shard translated a packet and could not transmit it.                                                                                                                                                                                        |
 
@@ -111,7 +115,8 @@ A tenant can ping through NAT66: its Echo Request is translated like a UDP
 datagram, the Echo Identifier masqueraded in the port's place, and the
 ICMPv6 errors the internet sends back about its flows — Destination
 Unreachable, Packet Too Big, Time Exceeded, Parameter Problem — reach it
-rewritten to describe the packet it sent. A ping to a NAT64-synthesized
+rewritten to describe the packet it sent. A Packet Too Big among them that
+reports less than 1280 reaches the tenant as 1280. A ping to a NAT64-synthesized
 address works too: the shard translates ICMPv6 Echo to ICMPv4 Echo and back.
 A reply that fits the internet path but not the fabric once the shard
 re-encapsulates it — 40 bytes bigger over NAT66, 60 over NAT64 — is still
@@ -121,14 +126,36 @@ the masquerade address, carrying the fabric route's MTU less those bytes.
 TCP rarely needs this, since the fabric's MSS clamp keeps its segments small
 enough; UDP and ICMP do.
 
+An ICMPv6 error a tenant sends about a packet the shard delivered to it, such as a
+Packet Too Big when the packet outgrew the tenant's MTU or a Port
+Unreachable, is translated the same way in the other direction. The shard
+finds the flow from the quoted packet, sends the error from the masquerade
+address, and puts the masquerade address and port into the quoted
+destination, so the internet host matches it to its socket. Over NAT64 the
+error becomes the ICMPv4 error RFC 7915 section 5.2 maps it to, a Packet Too
+Big as a Fragmentation Needed with the MTU less 20, and the quote is cut to
+the IPv4 header and the first 8 transport bytes. A Packet Too Big that reports
+less than 1280, the smallest MTU an IPv6 link may have, reaches the host as
+1280, or as 1260 over NAT64. An error about a flow with
+no live session, one not addressed to the quoted packet's sender, and one
+quoting anything but TCP or UDP is dropped as `icmp_untranslatable`.
+
 ICMPv4 errors about a tenant's NAT64 flows reach it as the ICMPv6 errors RFC
 7915 section 4.2 maps them to, quoted packet translated too, from the
 reporting router's address synthesized into the prefix the flow used — so
 traceroute names each IPv4 hop, and a Fragmentation Needed arrives as a
-Packet Too Big for 20 bytes more than the IPv4 MTU. The quote is carried
+Packet Too Big for 20 bytes more than the IPv4 MTU, never less than 1280, also
+when the router gives no MTU. The quote is carried
 whole unless the ICMPv6 packet would exceed 1280 bytes or the message
 carries RFC 4884 extensions; then it is cut to the first 8 bytes of the
 quoted transport header, which is all the kernel matches an error on.
+
+The shard does not fragment. A packet a tenant sends over NAT64 that is 1260
+bytes or less once translated, which is every IPv6 packet of 1280 bytes or
+less, leaves with "don't fragment" clear and a generated identification, so a
+router on a link below the IPv6 minimum can split it and the receiver can put
+it back together (RFC 7915 section 5.1). A larger packet keeps "don't
+fragment" with identification 0, so path MTU discovery still reports its limit.
 
 The `fib_*` reasons and the three after them all mean the same class of
 thing: the shard translated a packet and then could not get rid of it.

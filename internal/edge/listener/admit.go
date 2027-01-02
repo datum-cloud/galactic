@@ -40,6 +40,13 @@ type grant struct {
 	// notAfter is when the service stops granting, its validUntil less the
 	// cell's maximum skew, or zero for never.
 	notAfter time.Time
+	// awaiting is why a listener already accepted keeps this grant without
+	// its EdgeService's admission being current, or "" when the admission is
+	// current.
+	awaiting string
+	// awaitingUntil is when the wait for the admission ends and the listener
+	// withdraws, or zero when it is not waiting.
+	awaitingUntil time.Time
 }
 
 // admit decides whether l is accepted, in order: its provider may hold a
@@ -87,6 +94,12 @@ func (r *Reconciler) admit(ctx context.Context, l *galacticv1alpha1.EdgeListener
 // checkGrant checks l's EdgeService svc: it exists and is not being deleted,
 // grants l's provider SocketAccess and PublicListener on the provider's
 // ingress gVPC, has not expired, and serves no older listener that contends.
+// Last, it reads svc's Admitted condition: False for its current generation
+// refuses l, while one for an older generation, which the EdgeService
+// reconciler has yet to replace, lets l keep its grant when keepsServing, and
+// otherwise has it wait. A listener keeps it for at most the admission wait,
+// counted from when its Accepted condition began reporting AwaitingAdmission:
+// past that it is refused until the admission catches up.
 func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeListener,
 	svc *galacticv1alpha1.EdgeService, listeners []galacticv1alpha1.EdgeListener, now time.Time,
 ) (*grant, *refusal, error) {
@@ -101,7 +114,8 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 		return nil, refuse(notGranted, "EdgeService %s/%s grants provider %q, not %q", ref.Namespace, ref.Name,
 			svc.Spec.ProviderRef.Name, l.Spec.ProviderRef.Name), nil
 	}
-	if why := serviceNotAdmitted(svc); why != "" {
+	stale, why := serviceNotAdmitted(svc)
+	if why != "" {
 		return nil, refuse(notGranted, "EdgeService %s/%s %s", ref.Namespace, ref.Name, why), nil
 	}
 	for _, c := range []string{SocketAccess, PublicListener} {
@@ -134,7 +148,49 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 				ref.Namespace, ref.Name, o.Name), nil
 		}
 	}
-	return &grant{vpc: vpc, notAfter: notAfter}, nil, nil
+	g := &grant{vpc: vpc, notAfter: notAfter}
+	if stale != "" {
+		g.awaiting = fmt.Sprintf("EdgeService %s/%s %s", ref.Namespace, ref.Name, stale)
+		if !keepsServing(l, svc) {
+			if m := timedOutMessage(l, g.awaiting); m != "" {
+				return nil, refuse(galacticv1alpha1.EdgeListenerReasonAwaitingAdmission, "%s", m), nil
+			}
+			return nil, refuse(galacticv1alpha1.EdgeListenerReasonAwaitingAdmission, "%s", g.awaiting), nil
+		}
+		g.awaitingUntil = awaitingSince(l, now).Add(r.admissionWait())
+		if !now.Before(g.awaitingUntil) {
+			return nil, refuse(galacticv1alpha1.EdgeListenerReasonAwaitingAdmission,
+				"%s for longer than %s; the listener is withdrawn until the admission catches up",
+				g.awaiting, r.admissionWait()), nil
+		}
+	}
+	return g, nil, nil
+}
+
+// timedOutMessage returns l's Accepted message when l was withdrawn at its
+// admission deadline for the same wait on svc's admission, so the next pass
+// does not replace it with the plain stale message. It is empty for a listener
+// that has not timed out at its current generation.
+// A later EdgeService generation, or a changed admission wait, names a new
+// wait, so the message then falls back to the plain one.
+func timedOutMessage(l *galacticv1alpha1.EdgeListener, awaiting string) string {
+	a := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
+	if a == nil || a.Status != metav1.ConditionFalse || a.ObservedGeneration != l.Generation ||
+		a.Reason != galacticv1alpha1.EdgeListenerReasonAwaitingAdmission ||
+		!strings.HasPrefix(a.Message, awaiting+" for longer than ") {
+		return ""
+	}
+	return a.Message
+}
+
+// awaitingSince is when l's Accepted condition began reporting
+// AwaitingAdmission, or now when it does not yet.
+func awaitingSince(l *galacticv1alpha1.EdgeListener, now time.Time) time.Time {
+	a := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
+	if a == nil || a.Reason != galacticv1alpha1.EdgeListenerReasonAwaitingAdmission || a.LastTransitionTime.IsZero() {
+		return now
+	}
+	return a.LastTransitionTime.Time
 }
 
 // contends reports whether listener l may hold its addresses and service
@@ -146,18 +202,31 @@ func contends(l *galacticv1alpha1.EdgeListener) bool {
 		(c == nil || c.Status != metav1.ConditionFalse || c.ObservedGeneration != l.Generation)
 }
 
+// keepsServing reports whether l may keep its grant while svc's Admitted
+// condition is behind svc's generation: l was accepted at its own current
+// generation, and svc was admitted at an earlier generation of its own. A
+// listener whose spec has moved since, or a service with no admission yet,
+// such as a new one under a reused name, waits instead.
+func keepsServing(l *galacticv1alpha1.EdgeListener, svc *galacticv1alpha1.EdgeService) bool {
+	a := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
+	c := meta.FindStatusCondition(svc.Status.Conditions, attachment.ConditionServiceAdmitted)
+	return a != nil && a.Status == metav1.ConditionTrue && a.ObservedGeneration == l.Generation &&
+		c != nil && c.Status == metav1.ConditionTrue
+}
+
 // serviceNotAdmitted returns why svc's own Admitted condition does not admit
-// it, or "" when it does: the condition is True and describes svc's current
-// generation.
-func serviceNotAdmitted(svc *galacticv1alpha1.EdgeService) string {
+// it. stale is set when the condition does not describe svc's current
+// generation yet, which the EdgeService reconciler settles on its own; why is
+// set when it describes the current generation and does not admit.
+func serviceNotAdmitted(svc *galacticv1alpha1.EdgeService) (stale, why string) {
 	c := meta.FindStatusCondition(svc.Status.Conditions, attachment.ConditionServiceAdmitted)
 	switch {
 	case c == nil || c.ObservedGeneration != svc.Generation:
-		return fmt.Sprintf("has no Admitted condition for generation %d yet", svc.Generation)
+		return fmt.Sprintf("has no Admitted condition for generation %d yet", svc.Generation), ""
 	case c.Status != metav1.ConditionTrue:
-		return fmt.Sprintf("is not admitted: %s: %s", c.Reason, c.Message)
+		return "", fmt.Sprintf("is not admitted: %s: %s", c.Reason, c.Message)
 	}
-	return ""
+	return "", ""
 }
 
 // older reports whether listener a was created before b, breaking a tie by

@@ -6,88 +6,96 @@ package gc
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
+	"go.datum.net/galactic/internal/plumbing/intf"
+	"go.datum.net/galactic/internal/plumbing/vrf"
 )
 
 const testTenantNamespace = "ns-tenant"
 
-func TestActiveVPCsFromEndpointSlices(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatalf("add to scheme: %v", err)
-	}
-
-	tenantSlice := &discoveryv1.EndpointSlice{
+// remotePodSlice is the EndpointSlice galactic-bgp publishes for a pod of vpc
+// running on another node.
+func remotePodSlice(vpc string) *discoveryv1.EndpointSlice {
+	return &discoveryv1.EndpointSlice{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "tenant-slice",
+			Name:      "remote-pod",
 			Namespace: testTenantNamespace,
-			Labels: map[string]string{
-				crdnames.LabelTenantID: "2-JL",
-			},
+			Labels:    map[string]string{crdnames.LabelTenantID: crdnames.TenantIdentifier(vpc, "att")},
 		},
 		AddressType: discoveryv1.AddressTypeIPv6,
-	}
-	// A slice with the same label key but a malformed value (no "-") must
-	// not blow up the sweep or silently claim an empty-string VPC.
-	malformedSlice := &discoveryv1.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "malformed-slice",
-			Namespace: testTenantNamespace,
-			Labels: map[string]string{
-				crdnames.LabelTenantID: "malformed",
-			},
-		},
-		AddressType: discoveryv1.AddressTypeIPv6,
-	}
-	// A slice with no tenant label at all must not appear in the result —
-	// confirms the List call's own label selector, not just the parse step.
-	untaggedSlice := &discoveryv1.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "untagged-slice",
-			Namespace: testTenantNamespace,
-		},
-		AddressType: discoveryv1.AddressTypeIPv6,
-	}
-
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(tenantSlice, malformedSlice, untaggedSlice).
-		Build()
-
-	got, err := activeVPCsFromEndpointSlices(context.Background(), fakeClient)
-	if err != nil {
-		t.Fatalf("activeVPCsFromEndpointSlices: %v", err)
-	}
-
-	if !vpcInSet(got, "2") {
-		t.Errorf("activeVPCsFromEndpointSlices() = %v, want VPC %q present", got, "2")
-	}
-	if len(got) != 1 {
-		t.Errorf("activeVPCsFromEndpointSlices() = %v, want exactly one VPC "+
-			"(malformed/untagged slices must not contribute)", got)
+		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"fd00::1"}}},
 	}
 }
 
-func TestActiveVPCsFromEndpointSlices_NoSlices(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatalf("add to scheme: %v", err)
+// TestRemotePodDoesNotKeepVRF leaves a pod of VPC b on another node as the
+// only user of b anywhere: this node holds b's VRF with no attachment, no
+// advertisement and no edge use, so b's VRF is collected.
+func TestRemotePodDoesNotKeepVRF(t *testing.T) {
+	withFakeLinks(t, vrfLinks("a", "b"), nil)
+	k8s := edgeTestClient(t, "a", "b")
+	if err := k8s.Create(context.Background(), remotePodSlice("b")); err != nil {
+		t.Fatal(err)
 	}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-	got, err := activeVPCsFromEndpointSlices(context.Background(), fakeClient)
+	got, err := CollectOrphanedVRFs(context.Background(), k8s, edgeTestNamespace, edgeTestNode, using())
 	if err != nil {
-		t.Fatalf("activeVPCsFromEndpointSlices: %v", err)
+		t.Fatal(err)
+	}
+	if want := []string{intf.GenerateInterfaceNameVRF("b")}; !slices.Equal(got, want) {
+		t.Fatalf("orphaned VRFs = %v, want %v", got, want)
+	}
+}
+
+// TestIngressSidecarOnNodeKeepsVRF publishes the advertisement Worker writes
+// for the ingress sidecar's claim in VPC c, named for the proxy's own
+// VPCAttachment, on this node's router. c's host VRF carries the sidecar's
+// return path, so it is kept, while b's, which nothing on this node uses, is
+// collected.
+func TestIngressSidecarOnNodeKeepsVRF(t *testing.T) {
+	withFakeLinks(t, vrfLinks("a", "b", "c"), nil)
+	k8s := edgeTestClient(t, "a", "b", "c")
+	adv := &bgpv1alpha1.BGPAdvertisement{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      crdnames.BGPAdvertisementName("c", "ingress-proxy", edgeTestNode),
+			Namespace: edgeTestNamespace,
+		},
+		Spec: bgpv1alpha1.BGPAdvertisementSpec{RouterRef: bgpv1alpha1.RouterRef{Name: edgeTestRouter}},
+	}
+	if err := k8s.Create(context.Background(), adv); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := CollectOrphanedVRFs(context.Background(), k8s, edgeTestNamespace, edgeTestNode, using())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{intf.GenerateInterfaceNameVRF("b")}; !slices.Equal(got, want) {
+		t.Fatalf("orphaned VRFs = %v, want %v", got, want)
+	}
+}
+
+// TestSidecarTableVRFIsNotCollected puts a VRF with a table in the ingress
+// sidecar's range in the namespace GC reads, as a sidecar sharing it would
+// leave. GC never collects it: the sidecar owns it, and no host object
+// vouches for it.
+func TestSidecarTableVRFIsNotCollected(t *testing.T) {
+	links := vrfLinks("a", "b")
+	links[1].Table = vrf.SidecarTableIDBase + 1
+	withFakeLinks(t, links, nil)
+	k8s := edgeTestClient(t, "a", "b")
+
+	got, err := CollectOrphanedVRFs(context.Background(), k8s, edgeTestNamespace, edgeTestNode, using())
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(got) != 0 {
-		t.Errorf("activeVPCsFromEndpointSlices() = %v, want empty", got)
+		t.Fatalf("orphaned VRFs = %v, want none", got)
 	}
 }

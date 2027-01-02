@@ -18,8 +18,6 @@ type Metrics struct {
 	Events *EventCounters
 	// Egress is galactic-cni's egress shard group control-loop state.
 	Egress *EgressControl
-	// SidecarReturn is the ingress sidecar's host-side return path.
-	SidecarReturn *SidecarReturn
 	// EndpointSliceRepair counts the per-pod EndpointSlices galactic-cni's
 	// repair pass recreated and the passes that failed.
 	EndpointSliceRepair *EndpointSliceRepair
@@ -36,7 +34,7 @@ type Metrics struct {
 // state. A process calls New once.
 func New() *Metrics {
 	return &Metrics{
-		Events: NewEventCounters(), Egress: NewEgressControl(), SidecarReturn: NewSidecarReturn(),
+		Events: NewEventCounters(), Egress: NewEgressControl(),
 		EndpointSliceRepair: NewEndpointSliceRepair(), HostLinks: NewHostLinks(),
 		SourceFilter: NewSourceFilterControl(),
 	}
@@ -48,8 +46,20 @@ func (m *Metrics) RegisterDatapathCollector(objs *prog.UsidObjects) {
 	instmetrics.MustRegister(NewCollectorFromObjects(objs))
 }
 
+// RegisterTenantSrcStatus registers the series that report the tenant
+// source-block check's control plane: its configured mode, the mode each
+// attachment is checked in and the attachments it cannot cover. Call it once,
+// after the reconciler exists.
+func (m *Metrics) RegisterTenantSrcStatus(status TenantSrcStatus) {
+	instmetrics.MustRegister(NewTenantSrcStatusCollector(status))
+}
+
 // RegisterAttachmentCollector registers a collector reading each attachment's
 // host-link byte counters at every scrape. Call it once.
 func (m *Metrics) RegisterAttachmentCollector() {
 	instmetrics.MustRegister(NewAttachmentCollector(nldump.LinkList))
 }
+
+// galacticNamespace is the metric namespace of galactic-cni's series that
+// are not named for an eBPF program.
+const galacticNamespace = "galactic"

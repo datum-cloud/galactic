@@ -314,9 +314,18 @@ func TestLeasePolicies(t *testing.T) {
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: otherElection},
 		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: providerNS, Name: "other"}},
 	})
-	expect("another workload's ServiceAccount writing its own Lease", true, f.as(
-		"system:serviceaccount:"+providerNS+":other", nil).Create(ctx, &coordinationv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{Namespace: providerNS, Name: otherElection}}))
+	// The authorizer sees a new RoleBinding a moment after it is written:
+	// retry while RBAC still refuses the binding's subject.
+	otherSA := f.as("system:serviceaccount:"+providerNS+":other", nil)
+	var otherErr error
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		otherErr = otherSA.Create(ctx, &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: providerNS, Name: otherElection}})
+		if otherErr == nil || !strings.Contains(otherErr.Error(), "cannot create resource") || time.Now().After(deadline) {
+			break
+		}
+	}
+	expect("another workload's ServiceAccount writing its own Lease", true, otherErr)
 
 	// The ordering holds for every writer, an administrator included.
 	transitions := func(n int32) func(*coordinationv1.Lease) {

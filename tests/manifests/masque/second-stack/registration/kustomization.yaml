@@ -1,0 +1,20 @@
+# The stack's EdgeProvider, masque-b, listing its provider ServiceAccount,
+# and the operator's approval of it. Both are cluster-scoped, so this has no
+# namespace field.
+resources:
+  - ../../../../../config/masque/registration
+  - ../../../../../config/masque/approval
+patches:
+  - target: {kind: EdgeProvider, name: masque}
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: masque-b
+      - op: replace
+        path: /spec/serviceAccounts/0/namespace
+        value: masque-b-system
+  - target: {kind: EdgeProviderApproval, name: masque}
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: masque-b

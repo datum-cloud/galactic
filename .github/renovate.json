@@ -66,6 +66,14 @@
       "groupSlug": "gha"
     },
     {
+      "description": "Keep the galactic-debug curl build stage on the netshoot base's Alpine release: its curl links that release's ngtcp2, nghttp3 and GnuTLS. Bump its minor version by hand together with the base",
+      "matchManagers": ["dockerfile"],
+      "matchFileNames": ["containers/galactic-debug/Dockerfile"],
+      "matchDepNames": ["alpine"],
+      "matchUpdateTypes": ["major", "minor"],
+      "enabled": false
+    },
+    {
       "description": "Group all Docker image updates into one PR",
       "matchManagers": ["dockerfile"],
       "groupName": "Docker images",

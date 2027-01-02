@@ -3,3 +3,4 @@ kind: Kustomization
 resources:
   - galactic.datumapis.com_masqueendpoints.yaml
   - galactic.datumapis.com_masqueauthorizedkeys.yaml
+  - galactic.datumapis.com_networkworkloadidentities.yaml

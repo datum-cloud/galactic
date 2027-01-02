@@ -16,7 +16,7 @@
 // A stamped link is released only under its own ID, so cleanup of an earlier
 // attachment never touches a replacement's.
 //
-// Each VPC on the node is one ownership scope (internal/edge/ownership). A
+// Each VPC on the node is one ownership scope (internal/ownership). A
 // process takes over the scopes its predecessors held with Fence and Adopt,
 // and writes each scope only inside a commit, so a write prepared by an
 // earlier process, or before another writer's commit, never lands.
@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,8 +48,8 @@ import (
 	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/diag"
 	"go.datum.net/galactic/internal/edge/hostattach"
-	"go.datum.net/galactic/internal/edge/ownership"
 	"go.datum.net/galactic/internal/edge/timing"
+	"go.datum.net/galactic/internal/ownership"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attachreg"
 	"go.datum.net/galactic/internal/plumbing/intf"
 )
@@ -71,27 +72,70 @@ const (
 // process can tell a predecessor's scope from another writer's.
 const ownerPrefix = "galactic-edge/"
 
+// Link is an attachment's host link, as the agent registers it.
+type Link struct {
+	// VPC is the attachment's VPC.
+	VPC string
+	// AttachmentUID is the attachment the link carries the stamp of. It is
+	// empty when the agent clears an ifindex no attachment of its holds,
+	// such as the number of a deleted link a new link reuses.
+	AttachmentUID string
+	// Table is the routing table of the VPC's canonical host VRF.
+	Table uint32
+	// Index and Name are the link's ifindex and interface name.
+	Index uint32
+	Name  string
+	// Addr is the link's own address: the attachment's.
+	Addr netip.Addr
+	// Listener marks an Edge public listener attachment's link, which sends
+	// only replies that match a VIP translation row.
+	Listener bool
+}
+
+// LinkRoutes is a registered link and the prefixes it carries beyond its own
+// address.
+type LinkRoutes struct {
+	Link     Link
+	Prefixes []netip.Prefix
+}
+
 // Datapath registers attachment host links with the node's uSID datapath.
+// PinnedDatapath writes the pinned maps itself; WorkerDatapath claims each
+// link from Galactic Worker, which writes them (docs/worker/connector.md).
 type Datapath interface {
-	// Register registers the host link with ifindex, enslaved to the VRF
-	// with routing table vrfTable, as an edge link whose own address is
-	// addr: it carries nothing else until a gate opens for it, and nothing
-	// its traffic policy does not allow. The link is gated before any
-	// program that forwards its traffic is attached. It is called while a
-	// new link is still down. A listener link, an Edge public listener
-	// attachment's, sends only replies that match a VIP translation row; any
-	// other link has its listener mark cleared.
-	Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr, listener bool) error
-	// Unregister closes ifindex's gates and removes every row Register
+	// Register registers the host link, enslaved to the VRF with routing
+	// table l.Table, as an edge link whose own address is l.Addr: it carries
+	// nothing else until a gate opens for it, and nothing its traffic policy
+	// does not allow. The link is gated before any program that forwards
+	// its traffic is attached. It is called while a new link is still down,
+	// and returns only once the link is registered. A listener link, an Edge
+	// public listener attachment's, sends only replies that match a VIP
+	// translation row; any other link has its listener mark cleared.
+	Register(l Link) error
+	// Unregister closes l.Index's gates and removes every row Register
 	// wrote for it except the gate's link row and listener mark, so the
-	// link carries nothing beyond its own address until it is gone.
-	Unregister(ifindex uint32) error
+	// link carries nothing beyond its own address until it is gone. With no
+	// l.AttachmentUID it clears what an earlier link with the same ifindex
+	// left.
+	Unregister(l Link) error
 	// Forget removes ifindex's gate link row, once the link is deleted.
 	Forget(ifindex uint32) error
 	// SyncRoutes makes the destinations the workloads of the VRF with
-	// routing table vrfTable reach on this node's edge links exactly want,
-	// so the VRF's default route to the egress shards never takes them.
-	SyncRoutes(vrfTable uint32, want []netip.Prefix) error
+	// routing table vrfTable reach on this node's edge links exactly the
+	// links' own addresses and their prefixes, so the VRF's default route to
+	// the egress shards never takes them.
+	SyncRoutes(vrfTable uint32, links []LinkRoutes) error
+}
+
+// Want returns every destination links carry: each link's own address and
+// its prefixes.
+func Want(links []LinkRoutes) []netip.Prefix {
+	var out []netip.Prefix
+	for _, l := range links {
+		out = append(out, netip.PrefixFrom(l.Link.Addr, l.Link.Addr.BitLen()))
+		out = append(out, l.Prefixes...)
+	}
+	return out
 }
 
 // Agent reconciles the host state of the attachments on one node.
@@ -152,6 +196,9 @@ type Agent struct {
 	// lost holds the scopes another writer took from this process.
 	lostMu sync.Mutex
 	lost   map[string]bool
+	// workerScopes holds the scopes a galactic-worker incarnation owns while
+	// this process runs without --worker-socket, guarded by lostMu.
+	workerScopes map[string]bool
 	// held is, for the pass under way, each attachment's prefixes from
 	// routes still accepted on this node, by attachment UID.
 	held map[string][]netip.Prefix
@@ -234,6 +281,9 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 		}
 	}
 
+	// A scope with no attachment or link left needs nothing from Worker's
+	// owner, so it no longer fails readiness.
+	a.keepWorkerScopes(scopes)
 	var outcomes []outcome
 	var errs []error
 	for _, vpc := range slices.Sorted(maps.Keys(scopes)) {
@@ -272,6 +322,19 @@ func (a *Agent) resolve(ctx context.Context, podUID string) podNS {
 // and programs every live attachment, in one snapshot commit.
 func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1.EdgeAttachment,
 	pods map[string]podNS) ([]outcome, error) {
+	// The edge gate scope is taken before anything else in the pass, so a
+	// newer process fences an older one there at once, not only at its first
+	// gate commit. A process a newer one fenced stops writing the VPC
+	// altogether and leaves its status to the newer one.
+	if _, err := a.ticket(EdgeGateScope(vpc)); err != nil {
+		if errors.Is(err, ownership.ErrNotOwner) || errors.Is(err, ownership.ErrTransitioning) {
+			a.markLost(EdgeGateScope(vpc))
+		}
+		return nil, fmt.Errorf("edge gate scope of VPC %s: %w", vpc, err)
+	}
+	if c, ok := a.Datapath.(Connector); ok {
+		return a.reconcileWorkerScope(c, vpc, active, releasing, pods)
+	}
 	scope := ownership.VPCScope(vpc)
 	unavailable := func(err error) ([]outcome, error) {
 		out := make([]outcome, 0, len(active))
@@ -281,10 +344,21 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 		}
 		return out, err
 	}
-	t, err := a.ticket(scope)
-	if err != nil {
+	// refused is the pass when no ticket for the scope can be had. While a
+	// galactic-worker incarnation owns the scope, deleted attachments are
+	// still released; any other writer's scope waits for it.
+	refused := func(err error) ([]outcome, error) {
+		if a.workerOwns(scope) {
+			return a.reconcileWorkerOwned(vpc, active, releasing, pods, err)
+		}
+		a.setWorkerOwned(scope, false)
 		return unavailable(err)
 	}
+	t, err := a.ticket(scope)
+	if err != nil {
+		return refused(err)
+	}
+	a.setWorkerOwned(scope, false)
 	var out []outcome
 	snapshot := func(t ownership.Ticket) (ownership.Ticket, error) {
 		return a.Ownership.CommitSnapshot(t, func() error {
@@ -301,7 +375,7 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 		// from a fresh ticket.
 		delete(a.tickets, scope)
 		if t, err = a.ticket(scope); err != nil {
-			return unavailable(err)
+			return refused(err)
 		}
 		next, err = snapshot(t)
 	}
@@ -318,6 +392,13 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 				return o.status == metav1.ConditionTrue
 			}), fmt.Errorf("commit: %w", err)
 		}
+		// Galactic Worker took the scope over, which it does for any scope
+		// with a host VRF on its node. The process still releases what is
+		// its own, and readiness names the flag; a handback lets it take the
+		// scope again.
+		if a.workerOwns(scope) {
+			return a.reconcileWorkerOwned(vpc, active, releasing, pods, fmt.Errorf("commit: %w", err))
+		}
 		// Another writer took the scope over; this process never takes it
 		// back.
 		a.markLost(scope)
@@ -327,9 +408,219 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 	return out, nil
 }
 
+// hintWorkerSocket tells an operator how to fix a pinned process that meets a
+// scope a galactic-worker incarnation owns.
+const hintWorkerSocket = "Galactic Worker owns the scope; run galactic-edge with --worker-socket"
+
+// workerOwns reports whether a galactic-worker incarnation owns scope.
+func (a *Agent) workerOwns(scope string) bool {
+	rec, err := a.Ownership.Read(scope)
+	return err == nil && ownership.WorkerOwned(rec.Owner)
+}
+
+// setWorkerOwned records whether a galactic-worker incarnation owns scope
+// while this process runs without --worker-socket.
+func (a *Agent) setWorkerOwned(scope string, owned bool) {
+	a.lostMu.Lock()
+	defer a.lostMu.Unlock()
+	if !owned {
+		delete(a.workerScopes, scope)
+		return
+	}
+	if a.workerScopes == nil {
+		a.workerScopes = map[string]bool{}
+	}
+	a.workerScopes[scope] = true
+}
+
+// keepWorkerScopes forgets the Worker-owned scopes of VPCs not in vpcs.
+func (a *Agent) keepWorkerScopes(vpcs map[string]bool) {
+	a.lostMu.Lock()
+	defer a.lostMu.Unlock()
+	live := map[string]bool{}
+	for vpc := range vpcs {
+		live[ownership.VPCScope(vpc)] = true
+	}
+	for scope := range a.workerScopes {
+		if !live[scope] {
+			delete(a.workerScopes, scope)
+		}
+	}
+}
+
+// reconcileWorkerOwned is reconcileScope when a galactic-worker incarnation
+// owns the VPC's scope and this process has no Worker connector. It cannot
+// program the scope: Worker owns the VPC's rows and this process takes no
+// ticket for them. A deleted attachment's link, its pod device and its gate
+// rows are this process's alone, so it still releases them, and the
+// attachment's node status reaches Released. A live attachment waits as
+// OwnershipUnavailable until the agent runs with --worker-socket. The pass
+// reports cause either way, so the misconfiguration stays visible.
+func (a *Agent) reconcileWorkerOwned(vpc string, active, releasing []*galacticv1alpha1.EdgeAttachment,
+	pods map[string]podNS, cause error) ([]outcome, error) {
+	a.setWorkerOwned(ownership.VPCScope(vpc), true)
+	cause = fmt.Errorf("%w: %s", cause, hintWorkerSocket)
+	out := make([]outcome, 0, len(active)+len(releasing))
+	for _, att := range active {
+		out = append(out, outcome{att: att, condition: galacticv1alpha1.EdgeAttachmentProgrammed,
+			status: metav1.ConditionFalse, reason: ReasonOwnershipUnavailable, message: cause.Error()})
+	}
+	all, err := hostattach.List(a.Host)
+	if err != nil {
+		return out, errors.Join(cause, err)
+	}
+	links := map[string]hostattach.ObservedAttachment{}
+	for _, l := range all {
+		if v, _, ok := hostattach.ParseLinkID(l.ID); ok && v == vpc {
+			links[l.ID] = l
+		}
+	}
+	for _, att := range active {
+		delete(links, hostattach.LinkID(att.Status.VPC, string(att.UID)))
+	}
+	errs := []error{cause}
+	var freed []outcome
+	for _, att := range releasing {
+		id := hostattach.LinkID(att.Status.VPC, string(att.UID))
+		err := a.release(att, links[id], pods[att.Spec.PodUID])
+		// A failed release is retried next pass with its attachment and
+		// pod, so the orphan loop below must not release it again.
+		delete(links, id)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("release %s/%s: %w", att.Namespace, att.Name, err))
+			a.Diag.CleanupFailed()
+			continue
+		}
+		freed = append(freed, released(att))
+	}
+	// What is left carries the scope's stamp but no attachment wants it.
+	for id, l := range links {
+		if err := a.release(nil, l, podNS{}); err != nil {
+			errs = append(errs, fmt.Errorf("release orphaned link %s: %w", id, err))
+			a.Diag.CleanupFailed()
+		}
+	}
+	// A released link's routed address is removed here, before Released is
+	// reported: Worker, which owns the VPC's rows, may never clean the VRF.
+	if len(freed) > 0 {
+		if err := a.syncRoutes(vpc); err != nil {
+			errs = append(errs, fmt.Errorf("sync local routes: %w", err))
+			return out, errors.Join(errs...)
+		}
+	}
+	return append(out, freed...), errors.Join(errs...)
+}
+
+// reconcileWorkerScope is reconcileScope when Galactic Worker registers the
+// scope's links (docs/worker/connector.md). Worker owns the VPC's scope, so
+// the pass takes no ticket for it: the links, devices and pods are
+// galactic-edge's own, and Worker writes every row of the shared VPC state
+// when the agent claims a link. A scope galactic-edge still owns is handed to
+// Worker first.
+func (a *Agent) reconcileWorkerScope(c Connector, vpc string, active, releasing []*galacticv1alpha1.EdgeAttachment,
+	pods map[string]podNS) ([]outcome, error) {
+	if err := a.handOver(c, vpc, active); err != nil {
+		// While Worker cannot be reached the scope stays as it is, and so
+		// does the status of every attachment Programmed: its link keeps
+		// forwarding. Any other attachment waits for Worker.
+		var we *WorkerError
+		if errors.As(err, &we) && we.Unreachable {
+			var out []outcome
+			for _, att := range active {
+				if !meta.IsStatusConditionTrue(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentProgrammed) {
+					out = append(out, outcome{att: att, condition: galacticv1alpha1.EdgeAttachmentProgrammed,
+						status: metav1.ConditionFalse, reason: ReasonWorkerUnavailable, message: err.Error()})
+				}
+			}
+			return out, err
+		}
+		out := make([]outcome, 0, len(active))
+		for _, att := range active {
+			out = append(out, outcome{att: att, condition: galacticv1alpha1.EdgeAttachmentProgrammed,
+				status: metav1.ConditionFalse, reason: ReasonOwnershipUnavailable, message: err.Error()})
+		}
+		return out, err
+	}
+	return a.applyScope(vpc, active, releasing, pods)
+}
+
+// handOver is galactic-edge's ownership transfer step for vpc's scope
+// (docs/worker/ownership.md, step 3). While this process, an older one, or a
+// Worker handback holds the scope, it claims every live link of the scope
+// from Worker, which reports the claims ScopeOwnedElsewhere and writes
+// nothing yet, and then gives the scope up with Relinquish. Worker then takes
+// the scope and commits a snapshot that includes those claims, so every
+// registered link keeps its rows throughout. A scope that is unowned or
+// Worker's needs nothing; one a newer galactic-edge process or any other
+// writer holds is refused.
+func (a *Agent) handOver(c Connector, vpc string, active []*galacticv1alpha1.EdgeAttachment) error {
+	scope := ownership.VPCScope(vpc)
+	if a.isLost(scope) {
+		return fmt.Errorf("%w: scope %s was taken over by another writer", ownership.ErrNotOwner, scope)
+	}
+	rec, err := a.Ownership.Read(scope)
+	if err != nil {
+		return err
+	}
+	ours := func(r ownership.Record) bool {
+		return r.Owner == a.Owner || olderIncarnation(r.Owner, a.Owner) || ownership.HandedBack(r.Owner) ||
+			(r.Owner == "" && r.Transitioning)
+	}
+	switch {
+	case rec.Owner == "" && !rec.Transitioning, ownership.WorkerOwned(rec.Owner):
+		return nil
+	case !ours(rec):
+		if strings.HasPrefix(rec.Owner, ownerPrefix) {
+			a.markLost(scope)
+		}
+		return fmt.Errorf("%w: %q owns %s", ownership.ErrNotOwner, rec.Owner, scope)
+	}
+	links, err := hostattach.List(a.Host)
+	if err != nil {
+		return err
+	}
+	byID := map[string]hostattach.ObservedAttachment{}
+	for _, l := range links {
+		byID[l.ID] = l
+	}
+	for _, att := range active {
+		l, ok := byID[hostattach.LinkID(att.Status.VPC, string(att.UID))]
+		addr, perr := netip.ParseAddr(att.Status.Address)
+		if !ok || l.HostIndex == 0 || perr != nil {
+			continue
+		}
+		if err := c.Prepare(Link{VPC: vpc, AttachmentUID: string(att.UID), Index: uint32(l.HostIndex),
+			Name: l.HostLink, Addr: addr}); err != nil {
+			// Worker refuses a link it would not authorize, such as one
+			// of an attachment no longer admitted. Worker removes that
+			// link's rows once it takes the scope, as revocation does, so
+			// the transfer goes on without it.
+			var we *WorkerError
+			if errors.As(err, &we) && we.Reason == ReasonWorkerRefused {
+				slog.Warn("galactic-edge: Worker refused a link's claim during the transfer",
+					"vpc", vpc, "link", l.HostLink, "err", err)
+				continue
+			}
+			return fmt.Errorf("claim %s before handing %s to Worker: %w", l.HostLink, scope, err)
+		}
+	}
+	if _, err := a.Ownership.Relinquish(scope, ours, ""); err != nil {
+		return fmt.Errorf("hand %s to Worker: %w", scope, err)
+	}
+	delete(a.tickets, scope)
+	slog.Info("galactic-edge: handed the VPC's scope to Galactic Worker", "vpc", vpc, "from", rec.Owner)
+	// Worker learns of the transfer from the claims, sent again.
+	if err := c.Nudge(vpc); err != nil {
+		slog.Warn("galactic-edge: could not ask Worker to take the VPC's scope; it retries on its own",
+			"vpc", vpc, "err", err)
+	}
+	return nil
+}
+
 // ticket returns this process's ticket for scope, taking the scope over the
-// first time: an unowned scope is claimed, and a scope an older galactic-edge
-// process owns, or was handing over, is fenced and adopted. A scope another
+// first time: an unowned scope is claimed, a scope an older galactic-edge
+// process owns, or was handing over, is fenced and adopted, and a scope a
+// Worker handback left is taken over. A scope another
 // writer owns or is handing over, or one a newer process took from this
 // one, is refused.
 func (a *Agent) ticket(scope string) (ownership.Ticket, error) {
@@ -360,6 +651,13 @@ func (a *Agent) ticket(scope string) (ownership.Ticket, error) {
 		if gen, err = a.Ownership.Fence(scope); err == nil {
 			t, err = a.Ownership.Adopt(scope, a.Owner, gen)
 		}
+	case ownership.HandedBack(rec.Owner):
+		// A Worker handback left the scope to its legacy writer
+		// (docs/worker/connector.md#rollback); the snapshot commit that
+		// follows registers every link again.
+		t, err = a.Ownership.Takeover(scope, a.Owner, func(r ownership.Record) bool {
+			return ownership.HandedBack(r.Owner)
+		})
 	case rec.Transitioning:
 		err = fmt.Errorf("%w: scope %s", ownership.ErrTransitioning, scope)
 	default:
@@ -390,12 +688,27 @@ func (a *Agent) isLost(scope string) bool {
 // Healthy fails once another writer has taken a scope from this process,
 // which then neither programs nor releases there: a restart starts a new
 // process that takes the scope over again if its holder was an older
-// galactic-edge, and reports why it cannot otherwise.
+// galactic-edge. It does not fail for a scope Galactic Worker owns, which a
+// restart cannot fix and which would stop this process renewing the gates of
+// the scopes it serves; Ready reports that.
 func (a *Agent) Healthy(*http.Request) error {
 	a.lostMu.Lock()
 	defer a.lostMu.Unlock()
 	if len(a.lost) > 0 {
 		return fmt.Errorf("lost ownership of %d scopes to another writer", len(a.lost))
+	}
+	return nil
+}
+
+// Ready fails while a galactic-worker incarnation owns a scope this process
+// runs without --worker-socket to serve. The process keeps reconciling the
+// scopes it owns; only the readiness report carries the warning.
+func (a *Agent) Ready(*http.Request) error {
+	a.lostMu.Lock()
+	defer a.lostMu.Unlock()
+	if len(a.workerScopes) > 0 {
+		return fmt.Errorf("%d scopes are owned by Galactic Worker: run galactic-edge with --worker-socket",
+			len(a.workerScopes))
 	}
 	return nil
 }
@@ -550,7 +863,8 @@ func holds(rt *galacticv1alpha1.EdgeRoute, node string) bool {
 // workload here to route, and no table ID to sync against. Its rows cannot
 // outlive the VRF: maintenance's Guard.Reclaim refuses to delete the VRF while
 // an attachment is not Released, and the agent reports Released only after a
-// snapshot pass that ran this with an empty want while the VRF still existed.
+// pass, a snapshot or one over a Worker-owned scope, that ran this without the
+// released link while the VRF still existed.
 func (a *Agent) syncRoutes(vpc string) error {
 	table, ok, err := hostattach.VRFTable(a.Host, intf.GenerateInterfaceNameVRF(vpc))
 	if err != nil || !ok {
@@ -560,7 +874,7 @@ func (a *Agent) syncRoutes(vpc string) error {
 	if err != nil {
 		return err
 	}
-	var want []netip.Prefix
+	var want []LinkRoutes
 	local := map[string]map[netip.Prefix]bool{}
 	for _, l := range links {
 		v, uid, ok := hostattach.ParseLinkID(l.ID)
@@ -575,14 +889,16 @@ func (a *Agent) syncRoutes(vpc string) error {
 			continue
 		}
 		own := netip.PrefixFrom(addr, addr.BitLen())
-		want = append(want, own)
+		lr := LinkRoutes{Link: Link{VPC: vpc, AttachmentUID: uid, Table: table, Index: uint32(l.HostIndex),
+			Name: l.HostLink, Addr: addr}}
 		local[uid] = map[netip.Prefix]bool{}
 		for _, p := range append(a.openPrefixes(l, addr.String()), a.held[uid]...) {
 			if p != own && !local[uid][p] {
 				local[uid][p] = true
-				want = append(want, p)
+				lr.Prefixes = append(lr.Prefixes, p)
 			}
 		}
+		want = append(want, lr)
 	}
 	if err := a.Datapath.SyncRoutes(table, want); err != nil {
 		return err
@@ -617,7 +933,7 @@ func (a *Agent) release(att *galacticv1alpha1.EdgeAttachment, link hostattach.Ob
 	}
 	if link.HostIndex != 0 {
 		// The link still carries this ID, so its ifindex is still its own.
-		if err := a.Datapath.Unregister(uint32(link.HostIndex)); err != nil {
+		if err := a.Datapath.Unregister(ownLink(link)); err != nil {
 			return err
 		}
 	}
@@ -632,6 +948,22 @@ func (a *Agent) release(att *galacticv1alpha1.EdgeAttachment, link hostattach.Ob
 		return err
 	}
 	return a.forget(link)
+}
+
+// workerReason is the condition reason of a datapath failure: Worker's
+// unavailability or refusal, or DatapathFailed.
+func workerReason(err error) string {
+	var we *WorkerError
+	if errors.As(err, &we) {
+		return we.Reason
+	}
+	return ReasonDatapathFailed
+}
+
+// ownLink is the Link of an observed stamped link, for unregistering it.
+func ownLink(l hostattach.ObservedAttachment) Link {
+	vpc, uid, _ := hostattach.ParseLinkID(l.ID)
+	return Link{VPC: vpc, AttachmentUID: uid, Index: uint32(l.HostIndex), Name: l.HostLink}
 }
 
 // forget removes a released link's gate link row.
@@ -653,7 +985,7 @@ func (a *Agent) releaseLink(spec hostattach.Attachment) error {
 	for _, l := range links {
 		if l.ID == spec.ID {
 			own = l
-			if err := a.Datapath.Unregister(uint32(l.HostIndex)); err != nil {
+			if err := a.Datapath.Unregister(ownLink(l)); err != nil {
 				return err
 			}
 		}
@@ -678,6 +1010,24 @@ func (a *Agent) program(att *galacticv1alpha1.EdgeAttachment, ns podNS, link hos
 	if err != nil {
 		return fail(ReasonProvisionFailed, err)
 	}
+	// workerFail reports a Worker failure. While Worker cannot be reached,
+	// a link it already registered keeps its rows, and forwarding never
+	// depends on Worker: an attachment Programmed on that link stays so,
+	// rather than ending its routes and sessions for an outage of Worker.
+	workerFail := func(err error) outcome {
+		var we *WorkerError
+		if errors.As(err, &we) && we.Unreachable && link.ID == spec.ID &&
+			meta.IsStatusConditionTrue(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentProgrammed) {
+			slog.Warn("galactic-edge: Galactic Worker is unreachable; keeping the attachment's registered link",
+				"attachment", att.Namespace+"/"+att.Name, "link", spec.HostLink, "err", err)
+			s := spec
+			return outcome{att: att, condition: galacticv1alpha1.EdgeAttachmentProgrammed,
+				status: metav1.ConditionTrue, reason: ReasonProgrammed,
+				message: fmt.Sprintf("host link %s in %s; Galactic Worker unreachable, its registration kept",
+					spec.HostLink, spec.HostVRF), spec: &s}
+		}
+		return fail(workerReason(err), err)
+	}
 	if reason, err := a.checkUnderlay(); err != nil {
 		return fail(reason, err)
 	}
@@ -692,6 +1042,14 @@ func (a *Agent) program(att *galacticv1alpha1.EdgeAttachment, ns podNS, link hos
 		return fail(ReasonNamespaceUnavailable, err)
 	}
 	defer func() { _ = pod.Close() }()
+	if c, ok := a.Datapath.(Connector); ok {
+		// Claimed before the link exists: Worker creates the VPC's node
+		// state for a VPC with a claim, and keeps it while the claim does.
+		if err := c.Prepare(Link{VPC: att.Status.VPC, AttachmentUID: string(att.UID), Name: spec.HostLink,
+			Addr: spec.Address}); err != nil {
+			return workerFail(err)
+		}
+	}
 	if reason, err := a.ensureHostVRF(att.Status.VPC, spec.HostVRF); err != nil {
 		return fail(reason, err)
 	}
@@ -703,11 +1061,12 @@ func (a *Agent) program(att *galacticv1alpha1.EdgeAttachment, ns podNS, link hos
 		// removed yet: they are cleared before the new link is registered,
 		// so it never carries another attachment's prefixes or policy.
 		if fresh || res.HostIndex != link.HostIndex {
-			datapathErr = a.Datapath.Unregister(uint32(res.HostIndex))
+			datapathErr = a.Datapath.Unregister(Link{VPC: att.Status.VPC, Index: uint32(res.HostIndex)})
 		}
 		if datapathErr == nil {
-			datapathErr = a.Datapath.Register(res.HostTable, uint32(res.HostIndex), spec.HostLink, spec.Address,
-				a.listener(att))
+			datapathErr = a.Datapath.Register(Link{VPC: att.Status.VPC, AttachmentUID: string(att.UID),
+				Table: res.HostTable, Index: uint32(res.HostIndex), Name: spec.HostLink, Addr: spec.Address,
+				Listener: a.listener(att)})
 		}
 		return datapathErr
 	}
@@ -736,7 +1095,7 @@ func (a *Agent) program(att *galacticv1alpha1.EdgeAttachment, ns podNS, link hos
 	case errors.Is(datapathErr, attachreg.ErrVRFNotRegistered):
 		return fail(ReasonHostVRFMissing, fmt.Errorf("%w: %s", err, a.noVPCState(att.Status.VPC)))
 	case datapathErr != nil:
-		return fail(ReasonDatapathFailed, err)
+		return workerFail(datapathErr)
 	case errors.Is(err, hostattach.ErrNamespaceReplaced):
 		return fail(ReasonNamespaceReplaced, err)
 	case err != nil:
@@ -801,6 +1160,9 @@ func (a *Agent) ensureHostVRF(vpc, name string) (string, error) {
 
 // noVPCState says why a gVPC's host VRF or its uSID entry is missing.
 func (a *Agent) noVPCState(vpc string) string {
+	if _, ok := a.Datapath.(Connector); ok {
+		return fmt.Sprintf("Galactic Worker creates the node state of the VPC %s for the attachment's claim", vpc)
+	}
 	if a.VPCState == nil {
 		return fmt.Sprintf("a workload of the VPC %s must run on the node", vpc)
 	}

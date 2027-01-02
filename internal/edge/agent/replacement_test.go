@@ -45,10 +45,10 @@ import (
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/hostattach"
-	"go.datum.net/galactic/internal/edge/ownership"
 	edgeprovider "go.datum.net/galactic/internal/edge/provider"
 	"go.datum.net/galactic/internal/edge/route"
 	"go.datum.net/galactic/internal/edge/timing"
+	"go.datum.net/galactic/internal/ownership"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/forwardgatemap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
@@ -130,12 +130,12 @@ func inNS(path string, fn func() error) error {
 	return fnErr
 }
 
-func (d nsDatapath) Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr, listener bool) error {
-	return inNS(d.host, func() error { return d.PinnedDatapath.Register(vrfTable, ifindex, ifname, addr, listener) })
+func (d nsDatapath) Register(l Link) error {
+	return inNS(d.host, func() error { return d.PinnedDatapath.Register(l) })
 }
 
-func (d nsDatapath) Unregister(ifindex uint32) error {
-	return inNS(d.host, func() error { return d.PinnedDatapath.Unregister(ifindex) })
+func (d nsDatapath) Unregister(l Link) error {
+	return inNS(d.host, func() error { return d.PinnedDatapath.Unregister(l) })
 }
 
 func startE2E(t *testing.T) *e2e {

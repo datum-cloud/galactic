@@ -357,6 +357,7 @@ func TestAuthorizedKeyAccess(t *testing.T) {
 	f := startKeyFixture(t)
 	ctx := context.Background()
 	f.applyManifest("rbac.yaml")
+	f.applyManifest("stack/rbac.yaml")
 	f.applyManifest("authorized-key-status-policy.yaml")
 	key := publicHex(vectorKey())
 	resource := authorizedKey("key", "", key)

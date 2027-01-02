@@ -24,6 +24,21 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [fabricrouterrevisions, fabricreleaseauthorizations]
     verbs: [get]
+  # Session state for the peers of the node's own router. FRR reports it and
+  # nothing else writes it for a fabric router. The agent reads the router
+  # and lists peers to find the ones that target it, and patches only their
+  # status. RBAC cannot scope this to one router, and no admission policy
+  # can either: nothing ties a node to its router's peers in a field a
+  # policy can read, so the agent selects its router's peers itself.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [bgprouters]
+    verbs: [get]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [bgppeers]
+    verbs: [list]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [bgppeers/status]
+    verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

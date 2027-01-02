@@ -1,0 +1,6 @@
+# The grant authority writing each network's workload identity pool and
+# configuration from its NetworkWorkloadIdentity, with its access to them.
+resources:
+  - ../../../../config/masque/authority
+components:
+  - ../../../../config/masque/authority/components/workload-identity

@@ -118,7 +118,10 @@ func TestRetirementBacksOffWhileGatewayNeverAcknowledges(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(address).WithObjects(
 		address, gateway("gw-d", "node-d"), gateway("gw-b", "node-b"), gateway("gw-a", "node-a"), gateway("gw-c", "node-c"),
 	).Build()
-	r := &RetirementReconciler{Client: c, APIReader: c}
+	// A clock in whole seconds, like the stored condition time, so a wait
+	// that only crosses a second boundary still reads as the minimum.
+	r := &RetirementReconciler{Client: c, APIReader: c,
+		now: func() time.Time { return time.Now().Truncate(time.Second) }}
 	key := client.ObjectKeyFromObject(address)
 	reconcile := func() time.Duration {
 		t.Helper()
@@ -151,20 +154,25 @@ func TestRetirementBacksOffWhileGatewayNeverAcknowledges(t *testing.T) {
 		t.Fatal("an unchanged wait rewrote status")
 	}
 
+	// The condition's time is stored in whole seconds, so the clock is fixed
+	// relative to the stored value and every wait is exact.
 	for _, tc := range []struct {
-		waited   time.Duration
-		min, max time.Duration
+		waited time.Duration
+		want   time.Duration
 	}{
-		{30 * time.Second, 30 * time.Second, 31 * time.Second},
-		{time.Hour, maxRetirementBackoff, maxRetirementBackoff},
+		{30 * time.Second, 30 * time.Second},
+		{90 * time.Second, 90 * time.Second},
+		{time.Hour, maxRetirementBackoff},
 	} {
+		transition := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
 		meta.FindStatusCondition(address.Status.Conditions, api.ConditionTypeAddressRetired).LastTransitionTime =
-			metav1.NewTime(time.Now().Add(-tc.waited))
+			transition
 		if err := c.Status().Update(ctx, address); err != nil {
 			t.Fatal(err)
 		}
-		if got := reconcile(); got < tc.min || got > tc.max {
-			t.Fatalf("after waiting %s: requeue = %s, want within [%s, %s]", tc.waited, got, tc.min, tc.max)
+		r.now = func() time.Time { return transition.Add(tc.waited) }
+		if got := reconcile(); got != tc.want {
+			t.Fatalf("after waiting %s: requeue = %s, want %s", tc.waited, got, tc.want)
 		}
 	}
 	if meta.IsStatusConditionTrue(address.Status.Conditions, api.ConditionTypeAddressRetired) {

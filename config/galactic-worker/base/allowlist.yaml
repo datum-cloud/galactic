@@ -1,0 +1,18 @@
+# ServiceAccounts and the Worker capabilities each may use
+# (docs/worker/contract.md, "Transport, identity and access"). A
+# ServiceAccount not listed may use none. A caller needs its handoff's
+# capability for every claim, and fabric.srv6 for destinations on other
+# nodes, so each service holds both whatever the placement. galactic-nat also
+# needs egressShardClaims, because its claims name its own EgressShard.
+# galactic-edge claims each edge link as a local.routed_link; it needs the
+# entry only when it runs with --worker-socket (config/galactic-edge/worker).
+serviceAccounts:
+  - serviceAccount: galactic-system/galactic-router
+    capabilities: [fabric.routes]
+  - serviceAccount: galactic-system/galactic-nat
+    capabilities: [local.veth_pair, fabric.srv6]
+    egressShardClaims: true
+  - serviceAccount: galactic-system/galactic-gateway
+    capabilities: [local.tap, fabric.srv6]
+  - serviceAccount: galactic-system/galactic-edge
+    capabilities: [local.routed_link]

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containernetworking/cni/pkg/skel"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -99,6 +100,30 @@ func TestReleaseKeepsReplacementsAdvertisement(t *testing.T) {
 	}
 	if len(adv.Spec.Prefixes) != 1 || string(adv.Spec.Prefixes[0]) != "fd20::"+newSandbox+"/96" {
 		t.Errorf("prefixes = %v, want only the replacement's", adv.Spec.Prefixes)
+	}
+}
+
+// TestReleaseDeletesNoAddressingAdvertisement: the DEL of the only container
+// of an attachment with no ipam block deletes the advertisement its ADD
+// wrote, marker and all.
+func TestReleaseDeletesNoAddressingAdvertisement(t *testing.T) {
+	withoutDatapath(t)
+	netns := "/var/run/netns/" + oldSandbox
+	withLiveNetNS(t, netns)
+	k8s := fakeClient(routerForNode(testRouterName, relNode, relNS, 65000))
+	cfg := publishConfig{vpc: relVPC, vpcAttachment: relAtt, ifaceType: ifaceTypeTap}
+	args := &skel.CmdArgs{ContainerID: oldSandbox, Netns: netns}
+	if _, err := publishBGPState(args, cfg, relNode, relNS, nil, testVPCHex1234, k8s); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := getAdvertisement(t, k8s, relNode); !ok {
+		t.Fatal("ADD wrote no advertisement")
+	}
+	if err := releaseAdvertisement(context.Background(), k8s, relNS, relVPC, relAtt, relNode, oldSandbox); err != nil {
+		t.Fatal(err)
+	}
+	if adv, ok := getAdvertisement(t, k8s, relNode); ok {
+		t.Fatalf("advertisement kept after its only container's DEL: %v", adv.Annotations)
 	}
 }
 

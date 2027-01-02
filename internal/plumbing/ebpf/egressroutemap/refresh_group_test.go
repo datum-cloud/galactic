@@ -148,7 +148,7 @@ func TestRefreshOrderedModeReturnsErrors(t *testing.T) {
 	reachable(t, shard)
 	// The resolver stub keys on the exact SID, so the tenant copies resolve too.
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(sid net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		return 1, dpShardMAC, dpUplinkMAC, nil
 	}
 	t.Cleanup(func() { resolveLinkAndL2Fn = prev })

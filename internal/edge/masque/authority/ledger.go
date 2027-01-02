@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,8 +31,12 @@ const (
 	// ledgerKey is the ConfigMap data key holding a ledger.
 	ledgerKey = "ledger.json"
 	// MaxEntries is the most entries, retired ones included, one ledger
-	// holds.
-	MaxEntries = 256
+	// holds. A new allocation's index is the entry count plus one, so an
+	// entry can never be removed to make room. 1024 worst-case entries
+	// encode within maxLedgerBytes (TestLedgerWorstCaseFits). A release
+	// with the earlier limit of 256 refuses new allocations past 256
+	// entries, and still reads and serves every entry of a larger ledger.
+	MaxEntries = 1024
 	// maxLedgerBytes bounds a ledger's encoded size.
 	maxLedgerBytes = 256 << 10
 	// rangeBits is the size of the connector and pool ranges a ledger
@@ -49,8 +54,11 @@ var ErrLedgerMissing = errors.New("allocation ledger does not exist")
 
 // allocationRefusalError is an error that says the ledger cannot allocate for a
 // connector as it stands, unlike one that says it could not be read or
-// written.
-type allocationRefusalError struct{ error }
+// written. reason is its reason label of ledgerRefusalsTotal.
+type allocationRefusalError struct {
+	reason string
+	error
+}
 
 func (r allocationRefusalError) Unwrap() error { return r.error }
 
@@ -111,7 +119,8 @@ type Ledgers struct {
 // disjoint IPv6 /80s inside one of the VPC's networks, and vpc's UID must be
 // the live VPC's. It refuses to replace an existing ledger, to create one
 // while an EdgeService the authority issued for the VPC in cell exists, and
-// to create one whose ranges overlap those of any other ledger of the VPC.
+// to create one whose ranges overlap those of any other ledger of the VPC, of
+// a key's assigned ranges or of the VPC's workload identity pool.
 func (s Ledgers) Init(ctx context.Context, vpc VPCRef, cell string, connectors, pools netip.Prefix) error {
 	if errs := validation.IsDNS1123Label(cell); len(errs) > 0 {
 		return fmt.Errorf("cell %q: %v", cell, errs)
@@ -174,6 +183,9 @@ func (s Ledgers) Init(ctx context.Context, vpc VPCRef, cell string, connectors, 
 	if err := s.clearOfAssigned(ctx, vpc, connectors, pools); err != nil {
 		return err
 	}
+	if err := s.clearOfWorkloadPools(ctx, vpc, connectors, pools); err != nil {
+		return err
+	}
 	l := &Ledger{VPC: vpc, Cell: cell, Connectors: connectors, Pools: pools, Entries: []Entry{}}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 		Namespace: s.Namespace, Name: LedgerName(vpc.UID, cell),
@@ -231,6 +243,26 @@ func (s Ledgers) clearOfAssigned(ctx context.Context, vpc VPCRef, ranges ...neti
 	return nil
 }
 
+// clearOfWorkloadPools refuses ledger ranges that overlap a workload identity
+// pool of vpc, whose sessions take their addresses from it.
+func (s Ledgers) clearOfWorkloadPools(ctx context.Context, vpc VPCRef, ranges ...netip.Prefix) error {
+	pools, err := workloadPools(ctx, s.Client, client.InNamespace(vpc.Namespace))
+	if err != nil {
+		return err
+	}
+	for i := range pools {
+		if pools[i].Spec.VPCRef.UID != vpc.UID {
+			continue
+		}
+		for _, p := range ranges {
+			if carries(&pools[i], p) {
+				return fmt.Errorf("range %s overlaps the workload identity pool of VPC %s", p, vpc.Selector())
+			}
+		}
+	}
+	return nil
+}
+
 // inNetworks reports whether p lies inside one of networks.
 func inNetworks(networks []cloudv1alpha1.Network, p netip.Prefix) bool {
 	for _, n := range networks {
@@ -255,11 +287,11 @@ func (s Ledgers) Read(ctx context.Context, vpcUID, cell string) (*Ledger, *corev
 	}
 	var l Ledger
 	if err := json.Unmarshal([]byte(cm.Data[ledgerKey]), &l); err != nil {
-		return nil, nil, allocationRefusalError{fmt.Errorf("decode ledger %s: %w", cm.Name, err)}
+		return nil, nil, allocationRefusalError{refusalMalformed, fmt.Errorf("decode ledger %s: %w", cm.Name, err)}
 	}
 	if l.VPC.UID != vpcUID || l.Cell != cell {
-		return nil, nil, allocationRefusalError{fmt.Errorf("ledger %s is for VPC %s in cell %s", cm.Name, l.VPC.UID,
-			l.Cell)}
+		return nil, nil, allocationRefusalError{refusalMalformed, fmt.Errorf("ledger %s is for VPC %s in cell %s",
+			cm.Name, l.VPC.UID, l.Cell)}
 	}
 	return &l, &cm, nil
 }
@@ -267,31 +299,40 @@ func (s Ledgers) Read(ctx context.Context, vpcUID, cell string) (*Ledger, *corev
 // Allocate returns connector's allocation in the ledger of vpcUID in cell,
 // adding one when the connector has none. A new allocation takes the next
 // /96 and /120 no entry ever held. It refuses a retired connector and a
-// full ledger.
+// full ledger, and counts each refusal in ledgerRefusalsTotal.
 func (s Ledgers) Allocate(ctx context.Context, vpcUID, cell, connector string) (Entry, error) {
 	var out Entry
 	err := s.update(ctx, vpcUID, cell, func(l *Ledger) (bool, error) {
 		if e, ok := l.Lookup(connector); ok {
 			if e.Retired {
-				return false, allocationRefusalError{fmt.Errorf("connector %s is retired", connector)}
+				return false, allocationRefusalError{refusalRetired, fmt.Errorf("connector %s is retired", connector)}
 			}
 			out = e
 			return false, nil
 		}
 		if len(l.Entries) >= MaxEntries {
-			return false, allocationRefusalError{fmt.Errorf("ledger is full at %d entries", MaxEntries)}
+			return false, allocationRefusalError{refusalFull, fmt.Errorf("ledger is full at %d entries", MaxEntries)}
 		}
-		n := uint64(len(l.Entries) + 1)
-		out = Entry{
-			Connector: connector, Allocation: uuid.NewString(),
-			Prefix:  netip.PrefixFrom(withIndex(l.Connectors.Addr(), n<<32), 96),
-			Pool:    netip.PrefixFrom(withIndex(l.Pools.Addr(), n<<8), 120),
-			Created: s.Now().UTC().Truncate(time.Second),
-		}
+		out = l.next(connector, s.Now())
 		l.Entries = append(l.Entries, out)
 		return true, nil
 	})
+	if reason := refusalReason(err); reason != "" {
+		ledgerRefusalsTotal.WithLabelValues(cell, reason).Inc()
+	}
 	return out, err
+}
+
+// next returns the entry a new allocation for connector at now takes: the
+// /96 and /120 at the index one past the last entry.
+func (l *Ledger) next(connector string, now time.Time) Entry {
+	n := uint64(len(l.Entries) + 1)
+	return Entry{
+		Connector: connector, Allocation: uuid.NewString(),
+		Prefix:  netip.PrefixFrom(withIndex(l.Connectors.Addr(), n<<32), 96),
+		Pool:    netip.PrefixFrom(withIndex(l.Pools.Addr(), n<<8), 120),
+		Created: now.UTC().Truncate(time.Second),
+	}
 }
 
 // Retire marks connector's allocation retired. Its /96 and pool stay
@@ -356,8 +397,88 @@ func encodeLedger(cm *corev1.ConfigMap, l *Ledger) error {
 		return err
 	}
 	if len(b) > maxLedgerBytes {
-		return allocationRefusalError{fmt.Errorf("ledger would be %d bytes, over the %d limit", len(b), maxLedgerBytes)}
+		return allocationRefusalError{refusalTooLarge,
+			fmt.Errorf("ledger would be %d bytes, over the %d limit", len(b), maxLedgerBytes)}
 	}
 	cm.Data = map[string]string{ledgerKey: string(b)}
 	return nil
+}
+
+// LedgerReport is a ledger as Show reports it.
+type LedgerReport struct {
+	// Name is the ledger's ConfigMap.
+	Name       string       `json:"name"`
+	VPC        VPCRef       `json:"vpc"`
+	Cell       string       `json:"cell"`
+	Connectors netip.Prefix `json:"connectors"`
+	Pools      netip.Prefix `json:"pools"`
+	// Limit is MaxEntries of the release that read the ledger.
+	Limit   int           `json:"limit"`
+	Entries []EntryReport `json:"entries"`
+}
+
+// EntryReport is one ledger entry, with what still refers to it.
+type EntryReport struct {
+	Connector string       `json:"connector"`
+	Prefix    netip.Prefix `json:"prefix"`
+	Pool      netip.Prefix `json:"pool"`
+	Created   time.Time    `json:"created"`
+	Retired   bool         `json:"retired"`
+	// Record reports whether a grant record of the connector exists.
+	Record bool `json:"record"`
+	// Keys are the MASQUEAuthorizedKeys of the authority namespace whose
+	// key, endpoint and VPC map to the entry, enabled or not.
+	Keys []KeyReport `json:"keys,omitempty"`
+}
+
+// KeyReport names a MASQUEAuthorizedKey that maps to a ledger entry.
+type KeyReport struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+}
+
+// Show reads the ledger of the live VPC vpc names in cell and reports each
+// entry with whether a grant record of its connector exists and which
+// present MASQUEAuthorizedKeys map to it, found by recomputing KeyGrantID
+// for every key naming the VPC. It writes nothing.
+func (s Ledgers) Show(ctx context.Context, vpc VPCRef, cell string) (*LedgerReport, error) {
+	var obj cloudv1alpha1.VPC
+	if err := s.Client.Get(ctx, client.ObjectKey{Namespace: vpc.Namespace, Name: vpc.Name}, &obj); err != nil {
+		return nil, fmt.Errorf("read VPC %s: %w", vpc.Selector(), err)
+	}
+	l, cm, err := s.Read(ctx, string(obj.UID), cell)
+	if err != nil {
+		return nil, err
+	}
+	var secrets corev1.SecretList
+	if err := s.Client.List(ctx, &secrets, client.InNamespace(s.Namespace),
+		client.MatchingLabels{LabelGrant: yes}); err != nil {
+		return nil, fmt.Errorf("list grant records: %w", err)
+	}
+	records := make(map[string]bool, len(secrets.Items))
+	for i := range secrets.Items {
+		records[secrets.Items[i].Name] = true
+	}
+	var keys galacticv1alpha1.MASQUEAuthorizedKeyList
+	// A cell without the MASQUEAuthorizedKey API has no keys.
+	if err := s.Client.List(ctx, &keys, client.InNamespace(s.Namespace)); err != nil && !meta.IsNoMatchError(err) {
+		return nil, fmt.Errorf("list authorized keys: %w", err)
+	}
+	byGrant := map[string][]KeyReport{}
+	for i := range keys.Items {
+		k := &keys.Items[i]
+		if k.Spec.VPCRef.Namespace != vpc.Namespace || k.Spec.VPCRef.Name != vpc.Name {
+			continue
+		}
+		id := KeyGrantID(k.Spec.PublicKey, l.VPC.UID, cell, k.Spec.EndpointRef.Name)
+		byGrant[id] = append(byGrant[id], KeyReport{Name: k.Name, Enabled: k.Spec.Enabled})
+	}
+	out := &LedgerReport{Name: cm.Name, VPC: l.VPC, Cell: l.Cell, Connectors: l.Connectors, Pools: l.Pools,
+		Limit: MaxEntries, Entries: make([]EntryReport, 0, len(l.Entries))}
+	for _, e := range l.Entries {
+		out.Entries = append(out.Entries, EntryReport{Connector: e.Connector, Prefix: e.Prefix, Pool: e.Pool,
+			Created: e.Created, Retired: e.Retired, Record: records[RecordName(e.Connector)],
+			Keys: byGrant[e.Connector]})
+	}
+	return out, nil
 }

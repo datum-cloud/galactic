@@ -86,6 +86,15 @@ spec:
                     - namespace
                     - uid
                   type: object
+                lastSeen:
+                  description: |-
+                    LastSeen is when a provider instance last saw the peer in its
+                    netmap. Instances refresh it about once an hour, not on every pass.
+                    The external tailnet reconciler deletes a peer not seen for a day,
+                    and its address is never issued again. Unset, the peer's creation
+                    time stands in.
+                  format: date-time
+                  type: string
                 nodeID:
                   description: |-
                     NodeID is the peer's stable node ID in the tailnet. Its gVPC address

@@ -29,11 +29,26 @@ An admitted attachment whose authority ends, because its service, pod,
 instance or grant went away, gets `Draining` True and an `Admission` Event
 that names the reason and the drain deadline. Core deletes it at that
 deadline and holds it with its finalizer until its node reports `Released`.
+If the node has not reported it 10 minutes after the deletion, core sets
+`ReleaseStuck` True with reason `ReleaseTimedOut`, records one `Cleanup` Event
+and counts the attachment in
+`galactic_edge_foundation_release_stuck_attachments`. It keeps the attachment's
+address allocation and finalizer until the node reports `Released` or is gone.
+A `galactic-edge` that runs without `--worker-socket` on a node where Galactic
+Worker owns the VPC's scope releases the attachment anyway. Its
+`worker-owned-scopes` readiness check fails and names the flag, and
+`galactic_edge_foundation_scopes_worker_owned` counts the scopes. The liveness
+probe stays healthy, so the kubelet does not restart the agent, which keeps
+renewing the gates of the scopes it serves. Run the agent with the flag to
+clear the warning. Live attachments there report `Programmed` False with
+reason `OwnershipUnavailable`.
 
 Each failure records one Event when it starts, not one per retry, and adds
 one to `galactic_edge_foundation_failures_total{stage, reason}`. A claim waiting to
 fence the previous holder (`WaitingForFencing`, `IndexRebuilt`) is the
-claim's normal path and records nothing.
+claim's normal path and records nothing. `IndexRebuilt` appears only when the
+gVPC already has another attachment; a gVPC's first claim skips it (see the
+prefix conflict rules in the provider contract).
 
 ## Correlation fields
 
@@ -257,6 +272,10 @@ requests on its own side. A request the client or its grant gets wrong
 alerts nothing. Each alert names the pod; start from its logs as in
 [Diagnose a MASQUE connector](#diagnose-a-masque-connector).
 
+The `masque-authority` alert group fires on the grant authority's
+allocation ledgers, by cell. Its metrics carry no VPC, so find the VPC from
+the keys that report `AllocationFailed` and from `ledger show`.
+
 ### GalacticEdgeMTUExceedsUnderlay
 
 The node's `--mtu` is larger than the largest packet the fabric underlay
@@ -299,12 +318,66 @@ sum by (outcome) (increase(galactic_masque_admissions_total{pod="<pod>"}[30m]))
 - `authorizer_failed`: the pod cannot reach the grant authority, or it times out. Check the `masque-authority` pods and the provider's projected token.
 - `incompatible` does not count toward this alert. It is a client on a contract version the provider does not support, refused with 400 before admission, so it never appears in `galactic_masque_admissions_total`.
 - `release_pending` does not count toward this alert. It is a connector that reconnected before the authority released its previous authorization, which takes up to about 30 s. The provider answers 503 with `Retry-After`. A steady stream of them points to a client that reconnects in a loop, not to a provider fault.
+- `limited` does not count toward this alert. A project, or the whole pod, is at its workload session limit: `galactic_masque_workload_identity_sessions_refused_total` tells which.
+- `token_in_use` does not count toward this alert. A workload came back with the same token before its earlier session ended, which takes up to 25 seconds after its connection drops. A steady stream of them can be a second client using the same token. The grant authority gives the same outcome to a key token that was already used. A client that sends one token over HTTP/3 and then HTTP/2 causes one now and then, but a steady stream for one key can be a copied token.
 - `attachment_failed`: follow [the workflow](#workflow) from the attachment in the `admission refused` log line.
 - `route_refused`, `route_failed`: see [GalacticMasqueRouteClaimsFailing](#galacticmasquerouteclaimsfailing).
 - `replace_failed`: the connector's previous request did not stop in time. Read that request's log lines by its session ID.
 - `path_mtu` does not count toward this alert. The client's path cannot carry a 1280-byte packet, so the request is refused under the `mtu` request outcome and the connector's open request keeps forwarding. See [GalacticMasquePathMTUTooSmall](#galacticmasquepathmtutoosmall).
 
 When admissions succeed, `galactic_connectip_tunnel_ends_total` with `cause` `backend_error` or `setup_failed` points at the packet device or address assignment. Read the `CONNECT-IP request ended` lines and check the node as in [step 5](#5-check-the-node).
+
+### GalacticMasqueTurnsClientsAway
+
+The whole pod is at one of its own caps, so it refuses whoever comes next
+with 503 and `Retry-After: 1`. See which cap, and what fills it:
+
+```promql
+sum by (pod, reason) (increase(galactic_connectip_cap_refusals_total[30m]))
+sum by (pod) (galactic_connectip_tunnels)
+sum by (pod) (galactic_connectip_admissions)
+```
+
+- `sessions`: every place is taken. See [GalacticMasqueNearlyFull](#galacticmasquenearlyfull).
+- `admissions` with few tunnels: a flood of requests, or an authority that answers slowly. Compare `galactic_connectip_requests_total` by `outcome`, and `galactic_connectip_admission_duration_seconds`.
+- `probes`: many clients at once are having their path checked over HTTP/3, or wait for an answer that never comes.
+
+### GalacticMasqueWorkloadsFull
+
+The pod admits as many workloads as `--max-workload-sessions` allows and
+refuses more, with 503 and `Retry-After`. Their tokens are not spent, so a
+later try can succeed while the token is valid. See which limit refuses:
+
+```promql
+sum by (pod, reason) (increase(galactic_masque_workload_identity_sessions_refused_total[30m]))
+```
+
+- `full`: the pod's limit, over all projects. Add a pod. Before raising the limit, check that the pods are ready and share the load, and that [GalacticMasqueTurnsClientsAway](#galacticmasqueturnsclientsaway) and [GalacticMasqueNearlyFull](#galacticmasquenearlyfull) are quiet: workloads share the pod's 64 places with connectors.
+- `tenant_full` does not fire this alert. One project is at `--max-workload-sessions-per-project`. That limit is checked first, so such a project never counts as `full`.
+- `connector_busy` does not fire it either. A device has three sessions open or ending.
+
+### GalacticMasqueNearlyFull
+
+The pod has carried more than 48 requests for 15 minutes. It has places for
+64, and a client that reconnects needs a second one until its old request
+ends, up to 25 seconds after its network changed. Compare the pods:
+
+```promql
+sum by (pod) (galactic_connectip_tunnels{job="masque-provider"})
+```
+
+If they are all this full, add a pod. If one is, and another is nearly
+empty, they were restarted: clients stay on the pod they reached. Workloads
+spread out again as their tokens expire. Connectors stay until they
+reconnect.
+
+### GalacticMasqueUpdateWontFit
+
+A rollout stops one provider pod at a time, and its clients move to the
+others. Those would then have fewer than 16 of their 64 places free on
+average, and might turn clients away. Workloads can meet their own limits
+well before that, which this alert doesn't see. Add a pod before the next
+rollout.
 
 ### GalacticMasqueRouteClaimsFailing
 
@@ -340,6 +413,44 @@ refused HTTP/3 for a growing interval without a probe, counted as
 `mtu_backoff`, which the alert leaves out. Many `limited` refusals with
 admission outcome `probe_limited` mean the probe cap is full of probes over
 paths that do not answer.
+
+### GalacticMasqueLedgerFull
+
+A VPC's allocation ledger in the alert's cell is full, so the authority
+refuses every key or connector of that VPC that needs a new /96. Keys and
+connectors that already have an entry keep working. Find the refused keys:
+
+```sh
+kubectl get masqueauthorizedkeys -n masque-system -o json | jq -r '.items[]
+  | select(any(.status.conditions[]?; .type == "Ready" and .reason == "AllocationFailed"))
+  | "\(.metadata.name) \(.spec.vpcRef.namespace)/\(.spec.vpcRef.name)"'
+```
+
+Then run `masque-authority ledger show --vpc <namespace/name> --cell <cell>`
+for each VPC listed, and follow
+[A key reports AllocationFailed](masque-authority.md#a-key-reports-allocationfailed).
+No entry is ever freed: the only recovery is a new ledger on fresh /80s,
+which renumbers the VPC
+([Ledger limit and recovery](masque-authority.md#ledger-limit-and-recovery)).
+
+### GalacticMasqueLedgerNearlyFull
+
+The fullest ledger in the alert's cell holds at least 90% of its entry
+limit, counting retired entries. The alert names no VPC. List the ledgers
+of the cell by size to find it:
+
+```sh
+kubectl get configmaps -n masque-system -l masque.galactic.datumapis.com/ledger=true -o json \
+  | jq -r '.items[] | .data["ledger.json"] | fromjson
+      | "\(.entries | length) \(.vpc.namespace)/\(.vpc.name) \(.cell)"' | sort -rn
+```
+
+`ledger show` tells entries that still serve a key or connector from
+retired ones and from ones with neither a record nor a key. Look for churn
+that takes entries: keys created anew rather than re-enabled, endpoints
+renamed, or connectors retired and created again. Plan the
+[recovery](masque-authority.md#ledger-limit-and-recovery) before the ledger
+is full.
 
 ### GalacticMasqueMetricsDown
 

@@ -87,6 +87,8 @@ type DesiredAdvertisement struct {
 	Prefixes        []string
 	Communities     []string
 	LocalPreference *uint32
+	// MED is the MULTI_EXIT_DISC attribute; nil leaves it off the path.
+	MED *uint32
 	// NextHop is the BGP next-hop address placed in MpReachNLRI (node's transit-reachable
 	// IPv6 address). Required when AddressFamily is l2vpn/evpn.
 	NextHop string

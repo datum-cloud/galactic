@@ -47,6 +47,7 @@ copy_to() {
 # rm -rf first: docker cp nests SRC inside an existing DEST.
 copy_config() {
   local node="$1"
+  docker exec "${node}" mkdir -p /galactic
   docker exec "${node}" rm -rf /galactic/config
   docker cp "${CONFIG_DIR}" "${node}:/galactic/config"
 }
@@ -74,6 +75,43 @@ apply_k() {
 apply_f() {
   local node="$1" path="$2"
   docker exec -i "${node}" kubectl apply -f "${path}"
+}
+
+# apply_xdp_mode NODE sets GALACTIC_XDP_MODE, from LAB_XDP_MODE (the
+# Taskfile's XDP_MODE), on every DaemonSet in NODE's cluster that attaches
+# Galactic XDP programs: galactic-nat and each edge node's
+# galactic-gateway-<node>. Empty or "auto" removes the variable, so the
+# processes decide from the NIC drivers and the lab's veths run native, as
+# before the option existed; "native" or "generic" forces that mode. Every
+# such DaemonSet is set together, since a gateway and a shard on one node
+# refuse to start beside each other in different modes (xdpmode.Claim), and
+# the call waits for each to roll out.
+#
+# kubectl apply -k leaves an env var set this way in place, so every deploy
+# calls this, removing the variable again when XDP_MODE is unset.
+apply_xdp_mode() {
+  local node="$1" mode="${LAB_XDP_MODE:-}" ds
+  local -a daemonsets
+  case "${mode}" in
+    "" | auto | native | generic) ;;
+    *)
+      echo "error: XDP_MODE must be empty, auto, native or generic, got \"${mode}\"" >&2
+      return 1
+      ;;
+  esac
+  mapfile -t daemonsets < <(docker exec "${node}" kubectl -n galactic-system get daemonsets \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -E '^galactic-(nat|gateway-.+)$')
+  for ds in "${daemonsets[@]}"; do
+    if [ -z "${mode}" ] || [ "${mode}" = auto ]; then
+      kube_retry docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' GALACTIC_XDP_MODE-
+    else
+      kube_retry docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' \
+        "GALACTIC_XDP_MODE=${mode}"
+    fi
+  done
+  for ds in "${daemonsets[@]}"; do
+    docker exec "${node}" kubectl -n galactic-system rollout status "daemonset/${ds}" --timeout=300s
+  done
 }
 
 ensure_namespace() {
@@ -157,5 +195,92 @@ pick_port() {
     [ -n "${PORTS_USED[${p}]:-}" ] || break
   done
   PORTS_USED[${p}]=1
+  # shellcheck disable=SC2034 # read by the scripts that source this file
   PORT_PICKED=${p}
+}
+
+# parallel_sites FUNCTION SITE... runs independent sites, waits for every child,
+# and fails if any child fails. Each child retains errexit and isolated variables.
+parallel_sites() {
+  local fn=$1 site pid rc=0 monitor=$- old_int old_term
+  shift
+  local -a pids=()
+  old_int=$(trap -p INT)
+  old_term=$(trap -p TERM)
+  trap 'trap - INT TERM; for pid in "${pids[@]}"; do kill -TERM -- "-${pid}" 2>/dev/null || true; done; wait; exit 130' INT
+  trap 'trap - INT TERM; for pid in "${pids[@]}"; do kill -TERM -- "-${pid}" 2>/dev/null || true; done; wait; exit 143' TERM
+  # Give each worker a process group so cancellation reaches its commands too.
+  set -m
+  for site in "$@"; do
+    (
+      # The outer worker records failures too. The inner shell retains
+      # errexit and leaves the site's EXIT trap available for cleanup.
+      set +m
+      set +e
+      started=$SECONDS
+      (set -e; "${fn}" "${site}")
+      status=$?
+      if [[ -n "${LAB_TIMING_DIR:-}" ]]; then
+        mkdir -p "${LAB_TIMING_DIR}" || exit 1
+        timing_file=$(mktemp --suffix=.tsv "${LAB_TIMING_DIR}/$(basename "$0" .sh)-${site}.XXXXXX") || exit 1
+        printf '%s\t%s\t%s\n' "${site}" "$((SECONDS-started))" "${status}" \
+          > "${timing_file}" || exit 1
+      fi
+      exit "${status}"
+    ) </dev/null &
+    pids+=("$!")
+  done
+  [[ "${monitor}" == *m* ]] || set +m
+  for pid in "${pids[@]}"; do
+    if ! wait "${pid}"; then
+      echo "Site worker ${pid} failed" >&2
+      rc=1
+    fi
+  done
+  trap - INT TERM
+  eval "${old_int}"
+  eval "${old_term}"
+  return "${rc}"
+}
+
+# PROBE_IMAGE: the netshoot release galactic-debug builds on. The Kind node
+# image has no ping, so node_ping runs one from it in the node's network
+# namespace.
+PROBE_IMAGE=${PROBE_IMAGE:-nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70}
+
+# node_ping NODE [NAME] -- PING_ARGS...: ping from NODE's network namespace.
+# Transit routers (clab-*) have busybox ping; Kind nodes borrow PROBE_IMAGE's,
+# in a container named NAME when given, so a caller can stop it with
+# `docker kill -s INT NAME`.
+node_ping() {
+  local node="$1" name=""
+  shift
+  if [ "$1" != -- ]; then name="$1"; shift; fi
+  shift
+  case "${node}" in
+    clab-*) docker exec "${node}" ping "$@" ;;
+    *) docker run --rm ${name:+--name "${name}"} --network "container:${node}" "${PROBE_IMAGE}" ping "$@" ;;
+  esac
+}
+
+# kube_retry CMD...: run a kubectl command, retrying up to five times in all
+# while it fails with "etcdserver: request timed out", which a loaded host
+# produces during rollouts. Any other failure returns at once. Its stdout
+# and stderr pass through unchanged and apart, from the last attempt.
+kube_retry() {
+  local i rc out err
+  out=$(mktemp) err=$(mktemp)
+  for i in 1 2 3 4 5; do
+    "$@" >"${out}" 2>"${err}"
+    rc=$?
+    if [ "${rc}" -eq 0 ] || ! grep -q 'etcdserver: request timed out' "${err}"; then
+      break
+    fi
+    echo "kube_retry: etcd timed out (attempt ${i} of 5): $*" >&2
+    sleep 5
+  done
+  cat "${out}"
+  cat "${err}" >&2
+  rm -f "${out}" "${err}"
+  return "${rc}"
 }

@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -42,6 +43,16 @@ const (
 
 	// KeyCopyDataKey is the data key of a key copy that holds the auth key.
 	KeyCopyDataKey = "authkey"
+
+	// KeyReaderName names the ClusterRole that reads auth keys and the
+	// RoleBinding to it in each namespace that holds an ExternalTailnet.
+	KeyReaderName = "tailnet-control-auth-key-reader"
+	// RoleBindingPolicyName names the admission policy that holds
+	// tailnet-control to that RoleBinding, bound to itself alone.
+	RoleBindingPolicyName = "tailnet-control-rolebindings"
+
+	controlNamespace      = "tailnet-system"
+	controlServiceAccount = "tailnet-control"
 
 	// servicePrefix, keyCopyPrefix and peerPrefix start the derived names.
 	servicePrefix = "et-"
@@ -341,6 +352,17 @@ func DesiredKeyCopy(et *galacticv1alpha1.ExternalTailnet, namespace string, key 
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{KeyCopyDataKey: slices.Clone(key)},
+	}
+}
+
+// DesiredKeyReaderBinding is the RoleBinding that lets tailnet-control read
+// auth keys in namespace.
+func DesiredKeyReaderBinding(namespace string) *rbacv1.RoleBinding {
+	return &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: KeyReaderName},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: KeyReaderName},
+		Subjects: []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: controlNamespace,
+			Name: controlServiceAccount}},
 	}
 }
 

@@ -1,89 +1,9 @@
-# The grant authority's permissions, as docs/edge/masque-authority.md lists
-# them. It reads and writes its grant records (Secrets) and allocation
-# ledgers (ConfigMaps) in its own namespace, watches them and the endpoint
-# fences to know when to act, turns MASQUEAuthorizedKeys into
-# grant records and reports their status, reviews the provider pods'
-# tokens, and lists every EdgeService for its revocation sweep.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: masque-authority
-  namespace: masque-system
-rules:
-  - apiGroups: [galactic.datumapis.com]
-    resources: [masqueendpoints, masqueauthorizedkeys]
-    verbs: [get, list, watch]
-  # Recording on an endpoint the revision its fence accepts, so the provider,
-  # which cannot watch fences, learns of it. RBAC cannot narrow a patch to
-  # one annotation; the authority patches only that one.
-  - apiGroups: [galactic.datumapis.com]
-    resources: [masqueendpoints]
-    verbs: [patch]
-  - apiGroups: [galactic.datumapis.com]
-    resources: [masqueauthorizedkeys/status]
-    verbs: [get, update, patch]
-  - apiGroups: [""]
-    resources: [secrets, configmaps]
-    verbs: [get, list, watch, create, update]
-  # Removing the grant record of a disabled or deleted authorized key.
-  - apiGroups: [""]
-    resources: [secrets]
-    verbs: [delete]
----
-# Authorizing public keys on MASQUE endpoints. Nothing binds it here: an
-# operator binds it to the writer that manages MASQUEAuthorizedKeys. It
-# grants no status writes; the authority owns status.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: masque-authorized-key-writer
-  namespace: masque-system
-rules:
-  - apiGroups: [galactic.datumapis.com]
-    resources: [masqueauthorizedkeys]
-    verbs: [get, list, watch, create, update, patch, delete]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: masque-endpoints
-  namespace: masque-system
-rules:
-  - apiGroups: [galactic.datumapis.com]
-    resources: [masqueendpoints]
-    verbs: [get, list, watch]
-  - apiGroups: [galactic.datumapis.com]
-    resources: [masqueendpoints/status]
-    verbs: [get, update, patch]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: masque-endpoints
-  namespace: masque-system
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: masque-endpoints
-subjects:
-  - kind: ServiceAccount
-    name: masque-provider
-    namespace: masque-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: masque-authority
-  namespace: masque-system
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: masque-authority
-subjects:
-  - kind: ServiceAccount
-    name: masque-authority
-    namespace: masque-system
----
+# The ClusterRoles every MASQUE stack in the cell shares. Each stack's
+# namespaced Roles and bindings are in stack/rbac.yaml.
+#
+# The grant authority reviews the provider pods' tokens and lists every
+# EdgeService for its revocation sweep. stack/rbac.yaml binds this to the
+# stack's authority.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -95,19 +15,6 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeservices]
     verbs: [list]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: masque-authority
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: masque-authority
-subjects:
-  - kind: ServiceAccount
-    name: masque-authority
-    namespace: masque-system
 ---
 # Issuing a connector's EdgeService in a tenant namespace. Nothing binds it
 # here: an operator binds it with a RoleBinding in each tenant namespace
@@ -128,10 +35,11 @@ rules:
     verbs: [get, list, watch, create, update, delete]
 ---
 # Reading the EdgeService and VPC an authorization names, in a tenant
-# namespace. Nothing binds it here: an operator binds it to
-# masque-system/masque-provider with a RoleBinding in each tenant namespace
-# the authority serves, beside masque-authority-tenant. Without it the
-# provider refuses every CONNECT-IP request with 503.
+# namespace. Nothing binds it here: an operator binds it to the stack's
+# masque-provider ServiceAccount (masque-system/masque-provider by default)
+# with a RoleBinding in each tenant namespace the authority serves, beside
+# masque-authority-tenant. Without it the provider refuses every CONNECT-IP
+# request with 503.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

@@ -33,6 +33,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/cni/vpcfence"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/gc"
 	"go.datum.net/galactic/internal/hostconf"
@@ -44,11 +45,53 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
 	"go.datum.net/galactic/internal/plumbing/nldump"
 	"go.datum.net/galactic/internal/plumbing/radv"
+	"go.datum.net/galactic/internal/tenantsrc"
 )
 
 // ebpfHealthCheckInterval controls how often Run polls attach.Health once the
 // eBPF datapath is running. A var, not a const, so tests can shrink it.
 var ebpfHealthCheckInterval = 10 * time.Second
+
+// runListenersBoundFn is called once by Run when its metrics and gRPC health
+// listeners are bound, with their addresses. Either is nil when that listener
+// could not be bound. Run binds them only after the datapath has loaded and
+// attached, so this is the event a test waits on, rather than guessing how long
+// the load takes. A var so a test can learn the ports Run got when asked for 0.
+var runListenersBoundFn = func(healthAddr, metricsAddr net.Addr) {}
+
+// startMetricsServer serves Prometheus metrics at the conventional /metrics
+// scrape path on port. It binds before returning, so the address is known and
+// the socket accepts before Run reports its listeners ready. A bind failure is
+// logged, as a serve failure always was, and returns a nil address. The
+// returned func shuts the server down.
+func startMetricsServer(ctx context.Context, port int) (net.Addr, func()) {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", instmetrics.Handler())
+	srv := &http.Server{
+		Addr:              fmt.Sprintf(":%d", port),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	stop := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("Failed to gracefully shut down metrics server", "err", err)
+		}
+	}
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", srv.Addr)
+	if err != nil {
+		slog.Error("Metrics server exited with error", "err", err)
+		return nil, stop
+	}
+	go func() {
+		if err := srv.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("Metrics server exited with error", "err", err)
+		}
+	}()
+	return lis.Addr(), stop
+}
 
 // ebpfGCSweepInterval controls how often Run runs the eBPF map GC sweeps once
 // the datapath is running. Matches galactic-router's own GC controller
@@ -68,14 +111,6 @@ var radvReconcileInterval = 2 * time.Second
 // own advertisements, so a pass only has to notice one that aged out or a guest
 // that just booted, and each pass costs a solicit per unresolved guest.
 var tapNeighReconcileInterval = 30 * time.Second
-
-// sidecarReturnReconcileInterval paces ensureSidecarReturnPath. Slower than
-// radv's ticker because each pass walks this node's network namespaces, and
-// faster than the credential refresh because what it installs points at a pod:
-// an Envoy restart changes the host-side veth and MAC the return route names,
-// and the sidecar creates the VRF holding the gateway address some time after
-// the pod is scheduled.
-var sidecarReturnReconcileInterval = 30 * time.Second
 
 // egressRouteRefreshInterval paces the egress_route_table re-resolution sweep.
 // Each entry's outgoing link and L2 addresses are resolved once by whoever
@@ -229,19 +264,50 @@ func resolveLogLevel() string {
 	return config.NormalizeLogLevel(os.Getenv(config.EnvLogLevel))
 }
 
-// resolveEgressShardSIDs reads the fabric-wide egress shard membership list
-// from the environment. An unset or empty value means no shard is configured
-// yet and is written into the conflist verbatim, with no default substituted.
-func resolveEgressShardSIDs() string {
-	return os.Getenv(config.EnvCNIEgressShardSIDs)
+// resolveEgressShardSIDs reads node's egress shard list from the environment:
+// its GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE entry when it has one, otherwise
+// the shared GALACTIC_CNI_EGRESS_SHARD_SIDS. An unset or empty value means no
+// shard is configured yet and is written into the conflist verbatim, with no
+// default substituted. A malformed per-node value is an error.
+func resolveEgressShardSIDs(node string) (string, error) {
+	sids, own, err := config.ResolveEgressShardSIDs(os.Getenv, node)
+	if err != nil {
+		return "", fmt.Errorf("per-node egress shard order: %w", err)
+	}
+	if own {
+		slog.Info("Using this node's own egress shard order", "shardSIDs", sids,
+			"shared", os.Getenv(config.EnvCNIEgressShardSIDs))
+	}
+	return sids, nil
 }
 
-// resolveNAT64Prefix reads the fabric-wide NAT64 prefix list from the
-// environment.
-// Empty means this fabric has no NAT64, and is written through verbatim for the
-// same reason the shard list is.
-func resolveNAT64Prefix() string {
-	return os.Getenv(config.EnvCNINAT64Prefix)
+// resolveNAT64Prefix reads node's NAT64 prefix list from the environment: its
+// GALACTIC_CNI_NAT64_PREFIX_BY_NODE entry when it has one, otherwise the
+// cell-wide GALACTIC_CNI_NAT64_PREFIX. Empty means this node has no NAT64, and
+// is written through verbatim for the same reason the shard list is. A
+// malformed per-node value is an error.
+func resolveNAT64Prefix(node string) (string, error) {
+	prefixes, own, err := config.ResolveNAT64Prefix(os.Getenv, node)
+	if err != nil {
+		return "", fmt.Errorf("per-node NAT64 prefix: %w", err)
+	}
+	if own {
+		slog.Info("Using this node's own NAT64 prefixes", "nat64Prefix", prefixes,
+			"shared", os.Getenv(config.EnvCNINAT64Prefix))
+	}
+	return prefixes, nil
+}
+
+// resolveNodeEgress reads node's egress shard list and NAT64 prefix list, each
+// from its per-node entry when it has one.
+func resolveNodeEgress(node string) (shardSIDs, nat64Prefix string, err error) {
+	if shardSIDs, err = resolveEgressShardSIDs(node); err != nil {
+		return "", "", err
+	}
+	if nat64Prefix, err = resolveNAT64Prefix(node); err != nil {
+		return "", "", err
+	}
+	return shardSIDs, nat64Prefix, nil
 }
 
 // resolveEBPFInterfaces resolves the eBPF datapath's interface list, from the
@@ -374,8 +440,13 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 
 	// 4. Write static conflist to /host/etc/cni/net.d/10-galactic.conflist
 	logLevel := resolveLogLevel()
-	egressShardSIDs := resolveEgressShardSIDs()
-	nat64Prefix := resolveNAT64Prefix()
+	egressShardSIDs, nat64Prefix, err := resolveNodeEgress(nodeName)
+	if err != nil {
+		return err
+	}
+	if err := applyNodeInterfaces(nodeName); err != nil {
+		return err
+	}
 	ebpfInterfaces := resolveEBPFInterfaces()
 	danDir := os.Getenv(config.EnvCNIDANDir)
 	conflistContent := renderConflist(&hostconf.HostConf{
@@ -388,6 +459,8 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 		NAT64Prefix:     nat64Prefix,
 		EBPFInterfaces:  ebpfInterfaces,
 		DANDir:          danDir,
+		// applyNodeInterfaces has resolved this node's value to a bare name.
+		EBPFPublicInterface: os.Getenv(config.EnvCNIEBPFPublicInterface),
 	})
 
 	if err := atomicWriteFile(HostConflist, []byte(conflistContent), 0644); err != nil {
@@ -416,12 +489,13 @@ func renderConflist(hc *hostconf.HostConf) string {
       "egress_shard_sids": %q,
       "nat64_prefix": %q,
       "ebpf_interfaces": %q,
+      "ebpf_public_interface": %q,
       "dan_dir": %q
     }
   ]
 }
 `, hc.NodeName, hc.Kubeconfig, hc.Namespace, hc.LogFile, hc.LogLevel,
-		hc.EgressShardSIDs, hc.NAT64Prefix, hc.EBPFInterfaces, hc.DANDir)
+		hc.EgressShardSIDs, hc.NAT64Prefix, hc.EBPFInterfaces, hc.EBPFPublicInterface, hc.DANDir)
 }
 
 // rewriteEBPFInterfaces rewrites the host conflist's ebpf_interfaces field to
@@ -519,13 +593,6 @@ type ebpfDatapathState struct {
 	// installs them.
 	egress attachreg.EgressConfig
 
-	// sidecarReap carries the ingress sidecar reaper's state from one sidecar
-	// return sweep to the next. Nil leaves reaping off.
-	sidecarReap *sidecarReaper
-
-	// sidecarReturn records each sidecar return sweep. Nil records nothing.
-	sidecarReturn *metrics.SidecarReturn
-
 	// endpointSliceRepair records each EndpointSlice repair pass. Nil records
 	// nothing.
 	endpointSliceRepair *metrics.EndpointSliceRepair
@@ -533,6 +600,12 @@ type ebpfDatapathState struct {
 	// trafficPolicy owns the node's traffic policy mode and NAT locators. Nil
 	// when the datapath is a test fake.
 	trafficPolicy *trafficPolicyState
+
+	// tenantSrc keeps the tenant source-block check's maps in step with this
+	// node's attachments. Nil when the check is not running.
+	tenantSrc *tenantSrcRunner
+	// tenantSrcSettings is the check's configured mode, read at startup.
+	tenantSrcSettings tenantsrc.Settings
 }
 
 // startEBPFDatapath loads and attaches the eBPF datapath and returns the state
@@ -543,6 +616,12 @@ type ebpfDatapathState struct {
 // only forwarding path, so there is no partial or legacy state to fall back
 // to.
 func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathState, io.Closer, error) {
+	// Read before the datapath loads, so an unknown mode stops the daemon
+	// here and not after the node has started forwarding.
+	tenantSrcSettings, err := loadTenantSrcSettings()
+	if err != nil {
+		return ebpfDatapathState{}, nil, err
+	}
 	egressCfg, err := config.ParseEgressGroupConfig(os.Getenv)
 	if err != nil {
 		return ebpfDatapathState{}, nil, fmt.Errorf("egress shard configuration: %w", err)
@@ -554,6 +633,13 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 
 	attach.SetHooks(m.Events.Hooks())
 
+	if err := applyNodeInterfaces(""); err != nil {
+		return ebpfDatapathState{}, nil, err
+	}
+	if err := checkTransport(); err != nil {
+		return ebpfDatapathState{}, nil, fmt.Errorf("eBPF datapath interface selection: %w", err)
+	}
+
 	datapath, ifaces, watcher, err := ebpfStartFn(ctx, attach.PinDir)
 	if err != nil {
 		return ebpfDatapathState{}, nil, fmt.Errorf("start eBPF uSID datapath: %w", err)
@@ -561,14 +647,13 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 	slog.Info("eBPF uSID datapath loaded, pinned, and attached", "interfaces", ifaces, "pinDir", attach.PinDir)
 
 	state := ebpfDatapathState{
-		ifaces: ifaces, watcher: watcher, sidecarReap: &sidecarReaper{},
+		ifaces: ifaces, watcher: watcher, tenantSrcSettings: tenantSrcSettings,
 		egressGroup: newEgressGroup(egressCfg, nil, nil, attach.PinDir),
 	}
 	state.egressGroup.ctl = m.Egress
-	state.sidecarReturn = m.SidecarReturn
 	state.endpointSliceRepair = m.EndpointSliceRepair
 	m.Egress.SetMode(string(egressCfg.Mode), string(config.EgressModeOrdered), string(config.EgressModeHashed))
-	watcher.OnChange(rewriteEBPFInterfaces)
+	watcher.OnChange(onAttachedSetChange)
 
 	// The closer is the loaded objects in production. A test fake stands in a
 	// plain mock closer, which correctly leaves the metrics, health, and GC
@@ -608,7 +693,6 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 	}
 	state.egressGroup = newEgressGroup(egressCfg, loadEgressShardSIDs(hostConf.EgressShardSIDs), nat64, attach.PinDir)
 	state.egressGroup.ctl = m.Egress
-	state.sidecarReturn = m.SidecarReturn
 	state.endpointSliceRepair = m.EndpointSliceRepair
 	// Ordered mode routes only to the configured shards, so their locators
 	// are the complete set. Hashed mode adds the cluster's EgressShards once
@@ -631,6 +715,9 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 	if egressCfg.Mode == config.EgressModeHashed {
 		startHashedEgress(ctx, state.egressGroup, hostConf.Namespace)
 	}
+	// A workload that holds a dedicated-egress rule is placed on one shard in
+	// either mode.
+	startExitPlacement(ctx, state.egressGroup, hostConf.Namespace, m.Egress)
 
 	return state, datapath, nil
 }
@@ -709,24 +796,6 @@ func startTapNeighborSweep(sem chan struct{}) {
 				slog.Info("Tap guest neighbor resolution incomplete; will retry",
 					"resolved", resolved, "pending", pending)
 			}
-		}()
-	default:
-	}
-}
-
-// startSidecarReturnSweep runs one ensureSidecarReturnPath pass off Run's
-// goroutine. A pass enters every network namespace on this node, so on a node
-// running a large Envoy fleet it would otherwise starve the credential refresh,
-// GC sweeps, and health check.
-//
-// sem is a size-1 semaphore, dropping a tick rather than queueing it when the
-// previous pass is still running.
-func startSidecarReturnSweep(ctx context.Context, sem chan struct{}, st ebpfDatapathState) {
-	select {
-	case sem <- struct{}{}:
-		go func() {
-			defer func() { <-sem }()
-			reconcileSidecarReturnPath(ctx, st)
 		}()
 	default:
 	}
@@ -1168,6 +1237,9 @@ func NewMetrics() *metrics.Metrics {
 //  9. Keeps the SRv6 ingress source filter's allow-list in step with this
 //     node's routes when it is enabled, reporting on its own
 //     srcFilterHealthServiceName health service.
+//  10. Writes each attachment's owned IPv6 block into the tenant source-block
+//     check and sets its mode, on every attachment interface or
+//     BGPAdvertisement change (see tenantsrc.go).
 func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	slog.Info("Starting CNI installer run daemon", "grpcHealthPort", grpcHealthPort, "metricsPort", metricsPort)
 
@@ -1190,6 +1262,17 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	// the BGPRouter carrying the locator may not exist yet.
 	reconcileLocatorLocalRoute(ctx, ebpfState)
 
+	// Legacy ingress sidecars can still run on a node using Worker.
+	go runSidecarReturn(ctx, ebpfState)
+
+	// Write each attachment's owned block into the tenant source-block check,
+	// and keep it in step as attachments change. With the mode audit or
+	// enforce, a check that cannot run stops the daemon rather than leave
+	// workloads unchecked.
+	if err := startTenantSrc(ctx, &ebpfState, ebpfState.tenantSrcSettings, m.RegisterTenantSrcStatus); err != nil {
+		return err
+	}
+
 	// Rebuild the attachment rows only CNI ADD otherwise writes, which a map
 	// recreated by this load has lost. Off this goroutine and retried while a
 	// pass fails or leaves attachments pending; the GC tick below repeats it.
@@ -1202,25 +1285,8 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	startPublicUplinkWatch(ctx, ebpfState)
 
 	// Serve Prometheus metrics at the conventional /metrics scrape path.
-	metricsMux := http.NewServeMux()
-	metricsMux.Handle("/metrics", instmetrics.Handler())
-	metricsSrv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", metricsPort),
-		Handler:           metricsMux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	go func() {
-		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("Metrics server exited with error", "err", err)
-		}
-	}()
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
-			slog.Warn("Failed to gracefully shut down metrics server", "err", err)
-		}
-	}()
+	metricsAddr, stopMetrics := startMetricsServer(ctx, metricsPort)
+	defer stopMetrics()
 
 	// Start gRPC health check server
 	var lc net.ListenConfig
@@ -1237,6 +1303,8 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	}
 
 	startSourceFilter(ctx, ebpfState, healthSrv, m.SourceFilter)
+
+	runListenersBoundFn(lis.Addr(), metricsAddr)
 
 	go func() {
 		if err := grpcSrv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -1286,15 +1354,12 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	tapNeighTicker := time.NewTicker(tapNeighReconcileInterval)
 	defer tapNeighTicker.Stop()
 
-	sidecarReturnTicker := time.NewTicker(sidecarReturnReconcileInterval)
-	defer sidecarReturnTicker.Stop()
 	// Size-1 semaphore, so at most one sweep runs at a time and a tick
 	// arriving during one is dropped instead of piling up behind it.
 	tapNeighSem := make(chan struct{}, 1)
 	hostLinkRepairSem := make(chan struct{}, 1)
 	staleTapSem := make(chan struct{}, 1)
 	staleTaps := &staleTapReclaimer{}
-	sidecarReturnSem := make(chan struct{}, 1)
 	endpointSliceRepairSem := make(chan struct{}, 1)
 
 	// Once now, so a node restarting with a host link already stranded does
@@ -1304,6 +1369,7 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	egressRouteRefreshTicker := time.NewTicker(egressRouteRefreshInterval)
 	defer egressRouteRefreshTicker.Stop()
 	go ebpfState.egressGroup.run(ctx)
+	go ebpfState.egressGroup.watchLocalShards(ctx)
 	ebpfState.egressGroup.kick()
 
 	for {
@@ -1338,6 +1404,9 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 			ebpfState.mssClamp.reconcile()
 
 		case <-ebpfGCSweepTicker.C:
+			// Restores the check's rows and mode if a map was recreated empty,
+			// which no event reports.
+			ebpfState.tenantSrc.kick()
 			if ebpfState.objs != nil {
 				if removed, err := attach.SweepAttachmentIdentities(ebpfState.objs.AttachmentIdentityTable); err != nil {
 					slog.Error("GC: failed to sweep attachment identity map", "err", err)
@@ -1357,7 +1426,8 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 			// router's GC no longer sees them, and this daemon owns their
 			// eBPF rows and the tap teardown.
 			startStaleTapReclaim(ctx, staleTapSem, staleTaps, ebpfState, m.HostLinks)
-			result := gc.SweepEBPFVRFTable(ctx, ebpfState.k8sClient, ebpfState.namespace, ebpfState.nodeName, attach.PinDir)
+			result := gc.SweepEBPFVRFTable(ctx, ebpfState.k8sClient, ebpfState.namespace, ebpfState.nodeName, attach.PinDir,
+				vpcfence.WriteUnlessWorker)
 			logEBPFVRFSweepResult(result)
 
 			// nptv6_table's sweep is its map's only writer, so it registers
@@ -1390,13 +1460,6 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 			// the same pace: until it is, the guest is routed outside its
 			// VPC.
 			startHostLinkRepair(hostLinkRepairSem, m.HostLinks)
-
-		case <-sidecarReturnTicker.C:
-			// Install and re-assert the host side of the ingress sidecar's
-			// return path: the routes, neighbors, and uSID map entries a
-			// reply encapsulated toward this node's SID needs to reach an
-			// Envoy pod's per-VPC sidecar VRF.
-			startSidecarReturnSweep(ctx, sidecarReturnSem, ebpfState)
 
 		case <-egressRouteRefreshTicker.C:
 			// Re-resolve every egress route's outgoing link and L2 addresses.
@@ -1436,6 +1499,9 @@ func reportEBPFHealth(st ebpfDatapathState, healthSrv *health.Server, lastHealth
 	if st.objs == nil {
 		return
 	}
+	// The watcher reports only a changed set of names; a VLAN recreated under
+	// the same name, a new VLAN ID or a replaced bond member shows up here.
+	recheckTransport()
 	h := attach.Handle{Objs: st.objs, Watcher: st.watcher}
 	healthErr := h.Healthy()
 	healthy := healthErr == nil

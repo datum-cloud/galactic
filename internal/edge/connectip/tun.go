@@ -28,7 +28,7 @@ const (
 // TUNBackend is a PacketBackend for one VPC that exchanges packets with a
 // Linux TUN device. Packets from clients are written to the device, and
 // packets read from the device are delivered to the session whose delegated
-// /96 contains their destination. The caller must wrap this packet adapter
+// prefix contains their destination. The caller must wrap this packet adapter
 // with attachment/claim validation and independent forwarding expiry.
 type TUNBackend struct {
 	vpc string
@@ -80,12 +80,11 @@ func (b *TUNBackend) Close() error {
 	return err
 }
 
-// Open registers a session for a masked /96. It rejects another gVPC,
+// Open registers a session for its prefix (ValidPrefix). It rejects another gVPC,
 // an invalid prefix or a prefix already bound to a session.
 func (b *TUNBackend) Open(_ context.Context, info SessionInfo) (BackendSession, error) {
-	if !info.Prefix.IsValid() || !info.Prefix.Addr().Is6() || info.Prefix.Addr().Is4In6() ||
-		info.Prefix.Bits() != 96 || info.Prefix != info.Prefix.Masked() {
-		return nil, errors.New("invalid connector prefix")
+	if !ValidPrefix(info.Prefix) {
+		return nil, errors.New("invalid session prefix")
 	}
 	if info.VPC != b.vpc {
 		return nil, fmt.Errorf("TUN backend serves VPC %q, not %q", b.vpc, info.VPC)
@@ -122,7 +121,10 @@ func (b *TUNBackend) readLoop() {
 			continue
 		}
 		b.mu.Lock()
-		s := b.sessions[netip.PrefixFrom(dst, 96).Masked()]
+		s := b.sessions[netip.PrefixFrom(dst, workloadPrefixBits).Masked()]
+		if s == nil {
+			s = b.sessions[netip.PrefixFrom(dst, connectorPrefixBits).Masked()]
+		}
 		b.mu.Unlock()
 		if s == nil {
 			// The kernel sends its own multicast and link-local traffic,

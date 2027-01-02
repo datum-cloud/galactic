@@ -6,17 +6,20 @@ with the [system overview](overview.md) for components and ownership, or
 
 ## Find a task
 
-| I want to…                                           | Start here                                                                             |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Understand components and packet paths               | [Overview](overview.md), [system diagrams](architecture/README.md)                     |
-| Build, test or contribute                            | [Development](development/README.md), [coding conventions](development/conventions.md) |
-| Run a complete development environment               | [Local lab walkthrough](getting-started.md)                                            |
-| Deploy or operate a component                        | The component guides below and [shared operations](operations/README.md)               |
-| Inspect metrics and alerts                           | [Observability](observability/README.md)                                               |
-| Look up API resources                                | [API reference index](api/README.md)                                                   |
-| Evaluate a proposal or remaining implementation work | [Designs](designs/README.md)                                                           |
-| Find a dated review or test result                   | [Archive](archive/README.md)                                                           |
-| Change this documentation                            | [Documentation maintenance](development/documentation.md)                              |
+| I want to…                                           | Start here                                                                                                                           |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Understand components and packet paths               | [Overview](overview.md), [system diagrams](architecture/README.md)                                                                   |
+| Build, test or contribute                            | [Development](development/README.md), [coding conventions](development/conventions.md), [agent contributions](development/agents.md) |
+| Run a complete development environment               | [Local lab walkthrough](getting-started.md)                                                                                          |
+| Deploy or operate a component                        | The component guides below and [shared operations](operations/README.md)                                                             |
+| Inspect metrics and alerts                           | [Observability](observability/README.md)                                                                                             |
+| Give a workload dedicated egress addresses           | [Dedicated egress guide](nat/dedicated-egress.md)                                                                                    |
+| Run a transport side tagged (802.1Q) or untagged     | [Tagged and untagged transport](operations/vlan-transport.md)                                                                        |
+| Look up API resources                                | [API reference index](api/README.md)                                                                                                 |
+| Evaluate a proposal or remaining implementation work | [Designs](designs/README.md)                                                                                                         |
+| Follow the Galactic Worker integration branch        | [Worker contract](worker/README.md)                                                                                                  |
+| Find a dated review or test result                   | [Archive](archive/README.md)                                                                                                         |
+| Change this documentation                            | [Documentation maintenance](development/documentation.md)                                                                            |
 
 ## Component guides
 

@@ -6,10 +6,10 @@ metadata:
   labels:
     app.kubernetes.io/name: fabric-router-controller
 spec:
-  # Two replicas behind a leader election lease: only the leader
-  # reconciles, the other takes over within the lease duration. Nothing
-  # serves requests, so a gap between leaders delays work and loses none.
-  replicas: 2
+  # One replica. Leader election stays on, so a rollout that briefly runs two
+  # pods still elects one leader. Nothing serves requests, so a restart
+  # delays reconciliation until the pod returns and loses nothing.
+  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: fabric-router-controller
@@ -26,15 +26,6 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                topologyKey: kubernetes.io/hostname
-                labelSelector:
-                  matchLabels:
-                    app.kubernetes.io/name: fabric-router-controller
       containers:
         - name: controller
           # ":latest" is a placeholder: CI stamps a real version tag when it

@@ -185,6 +185,14 @@ type FRRRouterParametersSpec struct {
 	// +optional
 	AllowMartianNexthop bool `json:"allowMartianNexthop,omitempty"`
 
+	// ASPathMultipathRelax lets equal-length AS paths learned from
+	// different neighbor ASNs share a multipath set, which an eBGP underlay
+	// giving each neighbor its own ASN needs for ECMP. It renders
+	// `bgp bestpath as-path multipath-relax`; the router's
+	// familySettings.maximumPaths sets how many paths a set may hold.
+	// +optional
+	ASPathMultipathRelax bool `json:"asPathMultipathRelax,omitempty"`
+
 	// EBGPRequiresPolicy is FRR's RFC 8212 behavior: an eBGP session with
 	// no policy in a direction exchanges no routes in it. Unset or true
 	// keeps FRR's default, which is on; false renders
@@ -204,6 +212,42 @@ type FRRRouterParametersSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	BMPTargets []BMPTarget `json:"bmpTargets,omitempty"`
+
+	// BFDProfiles lists the BFD profiles a peer's transport.bfdProfile may
+	// name. Each renders as a profile in FRR's `bfd` block.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	BFDProfiles []FRRBFDProfile `json:"bfdProfiles,omitempty"`
+}
+
+// FRRBFDProfile is a named set of BFD session timers. An unset field keeps
+// FRR's default: detect multiplier 3, intervals 300 ms.
+type FRRBFDProfile struct {
+	// Name is the profile's FRR name.
+	Name FRRObjectName `json:"name"`
+
+	// DetectMultiplier is how many intervals may pass without a packet
+	// before the session is declared down.
+	// +optional
+	// +kubebuilder:validation:Minimum=2
+	// +kubebuilder:validation:Maximum=255
+	DetectMultiplier *int32 `json:"detectMultiplier,omitempty"`
+
+	// ReceiveIntervalMilliseconds is the minimum interval between control
+	// packets this router is willing to receive.
+	// +optional
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=60000
+	ReceiveIntervalMilliseconds *int32 `json:"receiveIntervalMilliseconds,omitempty"`
+
+	// TransmitIntervalMilliseconds is the minimum interval between control
+	// packets this router sends.
+	// +optional
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=60000
+	TransmitIntervalMilliseconds *int32 `json:"transmitIntervalMilliseconds,omitempty"`
 }
 
 // FRRRouterParametersStatus defines the observed state of FRRRouterParameters.

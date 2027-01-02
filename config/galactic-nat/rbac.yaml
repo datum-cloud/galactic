@@ -13,6 +13,14 @@
 # promises ("advertised into BGP... so every other node learns a kernel
 # SEG6 route toward it").
 #
+# bgpstaticroutes get the same full CRUD for the opt-in unicast origination of
+# dedicated exit prefixes (GALACTIC_NAT_ORIGINATE_EXIT_PREFIXES); see the rule
+# below.
+#
+# vpcattachments (get/list/watch) is read only with --worker-socket set: the
+# shard claims a local veth pair from Galactic Worker for each VPC with a
+# tenant attachment on its node, and learns those VPCs from the attachments.
+#
 # networkegresspolicies is deliberately NOT granted here: EgressShardReconciler
 # never reads or writes that CRD (it belongs to the earlier, now-superseded
 # #865 egress-policy stack this sharded-egress design replaces), so granting
@@ -36,10 +44,44 @@ rules:
     resources:
       - bgpadvertisements
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # bgpstaticroutes: with GALACTIC_NAT_ORIGINATE_EXIT_PREFIXES on, the shard
+  # writes a Discard route for each exit prefix it serves on the node's fabric
+  # router, next to the unicast bgpadvertisement that originates it. With it off
+  # the shard still lists them, to remove any it wrote earlier.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - bgpstaticroutes
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["galactic.datumapis.com"]
     resources:
       - bgprouters
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - vpcattachments
+    verbs: ["get", "list", "watch"]
+  # egressexitrules: the shard's exit rule control loop (internal/exitrule)
+  # reads rules through an informer and writes only their status, by server-side
+  # apply of one entry per shard. The list and watch are all it takes of the rule
+  # resource itself.
+  # vpcattachments above is read to resolve each rule's workload; the rule's
+  # block comes from the bgpadvertisements and bgprouters already granted.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - egressexitrules
+    verbs: ["list", "watch"]
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - egressexitrules/status
+    verbs: ["patch"]
+  # events: one for each exit prefix applied, drained, removed or suspended,
+  # and one warning per rule and reason when the table refuses a rule, naming
+  # the tenant and the rule. The recorder (mgr.GetEventRecorder) writes through
+  # the events.k8s.io API, so the core group is not granted.
+  - apiGroups: ["events.k8s.io"]
+    resources:
+      - events
+    verbs: ["create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

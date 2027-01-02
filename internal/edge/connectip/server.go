@@ -69,12 +69,14 @@ const (
 var deliveryTimeout = 5 * time.Second
 
 // Default limits apply to each zero field of Limits. They are the initial
-// per-pod targets in docs/designs/masque/contract.md; MaxSessions covers 32
-// active connectors plus 32 replacements. DefaultMaxConnectionsPerSource
-// fits those 32 connectors behind one NAT address plus 8 more, so a quarter
-// of them can hold a second connection while moving from HTTP/2 back to
-// HTTP/3. At 40, four sources are still needed to fill the 128 connections,
-// as at 32; 43 would let three do it.
+// per-pod targets in docs/designs/masque/contract.md; MaxSessions covers
+// 32 active connectors plus 32 replacements, and the alerts
+// GalacticMasqueNearlyFull and GalacticMasqueUpdateWontFit are set for
+// that many. DefaultMaxConnectionsPerSource fits those 32 connectors
+// behind one NAT address plus 8 more, so a quarter of them can hold a
+// second connection while moving from HTTP/2 back to HTTP/3. At 40, four
+// sources are still needed to fill the 128 connections, as at 32; 43 would
+// let three do it.
 const (
 	DefaultMaxConnections             = 128
 	DefaultMaxConnectionsPerSource    = 40
@@ -172,14 +174,21 @@ type Config struct {
 	// QUICConfig is optional; datagrams are always enabled, path MTU
 	// discovery is always disabled, and MaxIncomingStreams and
 	// HandshakeIdleTimeout come from Limits. Its InitialPacketSize is the
-	// fixed QUIC packet size, DefaultInitialPacketSize when nil or 0. A
-	// Tracer still receives every event.
+	// fixed QUIC packet size, DefaultInitialPacketSize when nil or 0. Its
+	// KeepAlivePeriod and MaxIdleTimeout are 5 s and 20 s when nil or 0; see
+	// livenessTimers. A Tracer still receives every event.
 	QUICConfig *quic.Config
 	// Limits is optional; see Limits for the defaults.
 	Limits Limits
 	// Admission authenticates requests and supplies an authorized prefix lease.
 	Admission Admission
-	Backend   PacketBackend
+	// RequestContext is optional. Given a request, it returns the context
+	// the request is served and admitted with, derived from the request's
+	// own. It passes Admission what a request carries beyond its credential
+	// and VPC, such as a proof bound to the request's TLS connection. It
+	// runs after ResolveEndpoint, on the context that returns.
+	RequestContext func(*http.Request) context.Context
+	Backend        PacketBackend
 	// Logger is optional and defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -190,6 +199,7 @@ type Server struct {
 	authority       string
 	template        *uritemplate.Template
 	admission       Admission
+	requestContext  func(*http.Request) context.Context
 	backend         PacketBackend
 	log             *slog.Logger
 	h3              *http3.Server
@@ -216,10 +226,16 @@ type Server struct {
 	// recently failed the probe.
 	backoff *probeBackoff
 
-	mu       sync.Mutex
-	closed   bool
-	sessions sync.WaitGroup
+	mu        sync.Mutex
+	closed    bool
+	listeners []*quic.EarlyListener
+	sessions  sync.WaitGroup
 }
+
+// requestContextMark marks a request's context before Config.RequestContext
+// runs, so that ServeHTTP can tell the hook returned a context derived from
+// it.
+type requestContextMark struct{}
 
 type quicConnKey struct{}
 
@@ -264,6 +280,8 @@ func NewServer(cfg Config) (*Server, error) {
 	if quicConf.InitialPacketSize == 0 {
 		quicConf.InitialPacketSize = DefaultInitialPacketSize
 	}
+	quicConf.KeepAlivePeriod = cmp.Or(quicConf.KeepAlivePeriod, liveness.quicPing)
+	quicConf.MaxIdleTimeout = cmp.Or(quicConf.MaxIdleTimeout, liveness.quicIdle)
 	limits := cfg.Limits.withDefaults()
 	quicConf.EnableDatagrams = true
 	// quic-go never shrinks a size it discovered, so a path that shrank
@@ -285,6 +303,7 @@ func NewServer(cfg Config) (*Server, error) {
 		authority:       cfg.Authority,
 		template:        template,
 		admission:       cfg.Admission,
+		requestContext:  cfg.RequestContext,
 		backend:         cfg.Backend,
 		log:             log,
 		limits:          limits,
@@ -300,6 +319,7 @@ func NewServer(cfg Config) (*Server, error) {
 		Handler:         s,
 		EnableDatagrams: true,
 		MaxHeaderBytes:  limits.MaxHeaderBytes,
+		IdleTimeout:     liveness.noRequest,
 		TLSConfig:       http3.ConfigureTLSConfig(cfg.TLSConfig),
 		QUICConfig:      quicConf,
 		Logger:          log,
@@ -308,6 +328,7 @@ func NewServer(cfg Config) (*Server, error) {
 			if w, ok := c.QlogTrace().(*pathWatch); ok {
 				w.attach(c)
 				ctx = context.WithValue(ctx, pathWatchKey{}, w)
+				ctx = context.WithValue(ctx, lastHeardKey{}, &w.heard)
 			}
 			return context.WithValue(ctx, quicConnKey{}, c)
 		},
@@ -323,21 +344,49 @@ func NewServer(cfg Config) (*Server, error) {
 		// net/http bounds the TLS handshake by ReadHeaderTimeout. HTTP/2
 		// streams then run without a read or write deadline.
 		ReadHeaderTimeout: limits.HandshakeTimeout,
-		IdleTimeout:       h2IdleTimeout,
+		IdleTimeout:       liveness.noRequest,
 		MaxHeaderBytes:    limits.MaxHeaderBytes,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams: limits.MaxStreamsPerConn,
-			SendPingTimeout:      h2PingTimeout,
-			PingTimeout:          h2PingTimeout,
+			SendPingTimeout:      liveness.h2Ping,
+			PingTimeout:          liveness.h2PingWait,
 		},
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if tlsConn, ok := c.(*tls.Conn); ok {
+				if counted, ok := tlsConn.NetConn().(*countedConn); ok {
+					return context.WithValue(ctx, lastHeardKey{}, &counted.heard)
+				}
+			}
+			return ctx
+		},
 	}
 	return s, nil
 }
 
 // Serve serves CONNECT-IP over HTTP/3 on conn until the server is closed.
+//
+// The server owns the QUIC listener, not the HTTP/3 server, so that Close can
+// close the connections still waiting in its accept queue; see
+// drainAcceptQueue. http3.Server does not wrap the session tickets of a
+// listener it did not create, so the settings check that guards 0-RTT resumption
+// does not run here; 0-RTT is off unless Config.QUICConfig turns it on.
 func (s *Server) Serve(conn net.PacketConn) error {
-	return s.h3.Serve(conn)
+	quicConf := s.h3.QUICConfig.Clone()
+	quicConf.EnableDatagrams = s.h3.EnableDatagrams
+	ln, err := quic.ListenEarly(conn, http3.ConfigureTLSConfig(s.h3.TLSConfig), quicConf)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return http.ErrServerClosed
+	}
+	s.listeners = append(s.listeners, ln)
+	s.mu.Unlock()
+	return s.h3.ServeListener(ln)
 }
 
 // Close closes every listener and connection and waits for every session to
@@ -345,10 +394,44 @@ func (s *Server) Serve(conn net.PacketConn) error {
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closed = true
+	listeners := s.listeners
+	s.listeners = nil
 	s.mu.Unlock()
-	err := errors.Join(s.h3.Close(), s.h2.Close())
+	// Close and drain the listeners before the HTTP/3 server: its Close waits
+	// for every connection handler, and until the listener is closed new
+	// handshakes keep landing in the accept queue.
+	var err error
+	for _, ln := range listeners {
+		err = errors.Join(err, ln.Close())
+		ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+		drainAcceptQueue(ctx, ln)
+		cancel()
+	}
+	err = errors.Join(err, s.h3.Close(), s.h2.Close())
 	s.sessions.Wait()
 	return err
+}
+
+// drainTimeout bounds how long Close waits for a closed listener's accept
+// queue to empty.
+const drainTimeout = 5 * time.Second
+
+// drainAcceptQueue closes every connection that finished its handshake and is
+// still waiting in the accept queue of ln, which must already be closed. After
+// a close, Accept returns the queued connections and then ErrServerClosed. The
+// HTTP/3 server stops accepting when it closes, so without this a client that
+// completed its handshake just before the close is never told, and waits for
+// its own idle timeout.
+func drainAcceptQueue(ctx context.Context, ln interface {
+	Accept(context.Context) (*quic.Conn, error)
+}) {
+	for {
+		c, err := ln.Accept(ctx)
+		if err != nil {
+			return
+		}
+		_ = c.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "server closed")
+	}
 }
 
 // ServeHTTP admits a CONNECT-IP request over HTTP/3 or HTTP/2 and, once
@@ -363,6 +446,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer release()
+		r = r.WithContext(ctx)
+	}
+	if s.requestContext != nil {
+		// The hook must derive its context from the request's, keeping the
+		// request's cancellation and what endpoint resolution added: a
+		// marker put in first must come back.
+		ctx := s.requestContext(r.WithContext(context.WithValue(r.Context(), requestContextMark{}, true)))
+		if marked, _ := ctx.Value(requestContextMark{}).(bool); !marked {
+			s.reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable,
+				"request context not derived from the request", nil)
+			return
+		}
 		r = r.WithContext(ctx)
 	}
 	switch r.ProtoMajor {
@@ -469,12 +564,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	// queue work behind them. The global caps come first, so a flood of
 	// credentials spends no digest work.
 	if !tryAcquire(s.active) {
+		capRefusals.WithLabelValues(capSessions).Inc()
 		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited, "too many sessions", nil)
 		return
 	}
 	defer release(s.active)
 	if !tryAcquire(s.admitting) {
+		capRefusals.WithLabelValues(capAdmissions).Inc()
 		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited, "too many admissions in progress", nil)
 		return
@@ -486,6 +583,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	actx := WithTransport(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport)
 	actx = WithClientID(actx, requestClientID(r))
 	actx = withPathProbe(actx, probe)
+	if heard, ok := r.Context().Value(lastHeardKey{}).(*lastHeard); ok {
+		actx = WithSilence(actx, heard.silent)
+	}
 	lease, admitted, err := s.admit(actx, transport, token, vpcName, probe)
 	if errors.Is(err, errProbeBackoff) {
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTUBackoff,
@@ -767,6 +867,7 @@ func (s *Server) acquireCredential(digest [sha256.Size]byte) bool {
 func (s *Server) acquireProbe(digest [sha256.Size]byte) (func(), error) {
 	limited := WithCause(ErrProbeLimited, "too many path probes in progress", retrySoon)
 	if !tryAcquire(s.probing) {
+		capRefusals.WithLabelValues(capProbes).Inc()
 		return nil, limited
 	}
 	s.countMu.Lock()
@@ -1162,6 +1263,10 @@ func admissionStatus(w http.ResponseWriter, err error) (int, string) {
 		return http.StatusForbidden, outcomeForbidden
 	case errors.Is(err, ErrReleasePending):
 		return http.StatusServiceUnavailable, outcomeReleasePending
+	case errors.Is(err, ErrLimited):
+		return http.StatusServiceUnavailable, outcomeLimited
+	case errors.Is(err, ErrTokenInUse):
+		return http.StatusServiceUnavailable, outcomeTokenInUse
 	default:
 		return http.StatusServiceUnavailable, outcomeUnavailable
 	}
@@ -1200,13 +1305,11 @@ func bearerToken(r *http.Request) (string, bool) {
 // Only IPv6 is carried, so a grant that routes IPv4 is refused rather than
 // advertised.
 func validGrant(info SessionInfo, routes []netip.Prefix, vpc string) bool {
-	p := info.Prefix
 	if slices.ContainsFunc(routes, func(r netip.Prefix) bool { return !r.Addr().Is6() || r.Addr().Is4In6() }) {
 		return false
 	}
 	return info.VPC == vpc && info.Principal != "" && info.Connector != "" && info.Attachment != "" &&
-		info.Claim != "" && info.Epoch != 0 && p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6() &&
-		p.Bits() == 96 && p == p.Masked()
+		info.Claim != "" && info.Epoch != 0 && ValidPrefix(info.Prefix)
 }
 
 // SupportedContractVersions are the Datum Connect contract versions the

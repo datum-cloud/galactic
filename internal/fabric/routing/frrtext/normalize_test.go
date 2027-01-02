@@ -63,6 +63,20 @@ func TestNormalizeAppliesDisplayRules(t *testing.T) {
 	}
 }
 
+// TestNormalizeHidesDefaultMaximumPaths: FRR hides maximum-paths at its
+// default of 64, and displays every other value.
+func TestNormalizeHidesDefaultMaximumPaths(t *testing.T) {
+	withPaths := func(n string) string {
+		return strings.Replace(config, "  neighbor PG activate\n", "  neighbor PG activate\n  maximum-paths "+n+"\n", 1)
+	}
+	if diff := Diff(Normalize(withPaths("64")), Normalize(config)); len(diff) > 0 {
+		t.Errorf("maximum-paths 64 is not hidden:\n%s", strings.Join(diff, "\n"))
+	}
+	if diff := Diff(Normalize(withPaths("8")), Normalize(config)); len(diff) == 0 {
+		t.Error("maximum-paths 8 compares equal to the default")
+	}
+}
+
 // TestNormalizeKeepsContexts: the same line in a different context, or a
 // changed line, is a difference.
 func TestNormalizeKeepsContexts(t *testing.T) {
@@ -73,6 +87,59 @@ func TestNormalizeKeepsContexts(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			if diff := Diff(Normalize(config), Normalize(changed)); len(diff) == 0 {
+				t.Error("a changed configuration compares equal")
+			}
+		})
+	}
+}
+
+// bfdWritten is a BFD profile and neighbor as an operator writes them.
+const bfdWritten = `bfd
+ profile fabric
+  detect-multiplier 3
+  receive-interval 300
+  transmit-interval 150
+!
+router bgp 64500
+ neighbor 2001:db8::1 bfd profile fabric
+`
+
+// bfdDisplayed is how FRR shows bfdWritten.
+const bfdDisplayed = `router bgp 64500
+ neighbor 2001:db8::1 bfd
+ neighbor 2001:db8::1 bfd profile fabric
+exit
+!
+bfd
+ profile fabric
+  transmit-interval 150
+ exit
+ !
+exit
+`
+
+// TestNormalizeBFD: the bfd block is a context with a nested context per
+// profile, default timers and the implied bare neighbor line compare equal,
+// and a changed timer or profile does not.
+func TestNormalizeBFD(t *testing.T) {
+	if diff := Diff(Normalize(bfdWritten), Normalize(bfdDisplayed)); len(diff) > 0 {
+		t.Errorf("BFD display rules not applied:\n%s", strings.Join(diff, "\n"))
+	}
+	cfg := Normalize(bfdDisplayed)
+	if cfg["bfd / profile fabric"]["transmit-interval 150"] != 1 {
+		t.Errorf("profile line not in its context: %v", cfg)
+	}
+	for name, changed := range map[string]string{
+		"timer changed":         strings.Replace(bfdDisplayed, "transmit-interval 150", "transmit-interval 200", 1),
+		"timer moved":           strings.Replace(bfdDisplayed, "transmit-interval 150", "receive-interval 150", 1),
+		"profile renamed":       strings.Replace(bfdDisplayed, " profile fabric\n ", " profile other\n ", 1),
+		"neighbor profile gone": strings.Replace(bfdDisplayed, " neighbor 2001:db8::1 bfd profile fabric\n", "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if changed == bfdDisplayed {
+				t.Fatal("replacement did not apply")
+			}
+			if diff := Diff(Normalize(bfdDisplayed), Normalize(changed)); len(diff) == 0 {
 				t.Error("a changed configuration compares equal")
 			}
 		})

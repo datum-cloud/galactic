@@ -3,8 +3,10 @@ package endpoints
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,7 +29,11 @@ import (
 // event, not on a retry.
 var neverRetry = wake.Backoff{Min: time.Hour, Max: time.Hour}
 
-const within = 10 * time.Second
+const (
+	within          = 10 * time.Second
+	secretsResource = "secrets"
+	fenceKey        = "fence.json"
+)
 
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -639,7 +645,7 @@ func TestUngrantedSecretLeavesOnlyItsEndpointUnserved(t *testing.T) {
 				var o client.ListOptions
 				o.ApplyOptions(opts)
 				if o.FieldSelector != nil && o.FieldSelector.String() == "metadata.name="+ungrantedSecret.Name {
-					return nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, ungrantedSecret.Name,
+					return nil, apierrors.NewForbidden(schema.GroupResource{Resource: secretsResource}, ungrantedSecret.Name,
 						errors.New("not granted"))
 				}
 			}
@@ -876,4 +882,255 @@ func TestAcknowledgmentIsRewrittenWhenTheLeaseWasAcquiredAfterIt(t *testing.T) {
 	if unchanged(status, changed, now.Add(-time.Minute)) {
 		t.Fatal("a changed state was not written")
 	}
+}
+
+type secretLiveness struct {
+	mu   sync.Mutex
+	live bool
+	gen  uint64
+}
+
+func (s *secretLiveness) SecretLive(string) bool  { s.mu.Lock(); defer s.mu.Unlock(); return s.live }
+func (s *secretLiveness) SecretGen(string) uint64 { s.mu.Lock(); defer s.mu.Unlock(); return s.gen }
+
+// registryAt is a registry whose clock the test moves, with one endpoint
+// applied by a check that began at the clock's start.
+func registryAt(t *testing.T) (
+	*Registry, *galacticv1alpha1.MASQUEEndpoint, *corev1.Secret, *liveness, *secretLiveness, *time.Time,
+) {
+	t.Helper()
+	endpoint, secret := testEndpoint(t, "window", time.Now().Add(time.Hour))
+	registry := NewRegistry()
+	live := &liveness{live: true, gen: 1}
+	secrets := &secretLiveness{live: true, gen: 1}
+	registry.UseWatches(live)
+	registry.UseSecretWatches(secrets)
+	now := time.Now()
+	registry.now = func() time.Time { return now }
+	if err := registry.ApplyWith(endpoint, secret, now, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !registry.Applied(endpoint.Spec) {
+		t.Fatal("a confirmed endpoint is not served")
+	}
+	// A change is after the check that began a moment before it.
+	now = now.Add(time.Second)
+	return registry, endpoint, secret, live, secrets, &now
+}
+
+// TestRepeatedChangesDoNotExtendAnUnconfirmedEntry reports a change every
+// 5 seconds for a minute while no pass confirms the entry: it is served for
+// MaxStaleness after the first change, not the last.
+func TestRepeatedChangesDoNotExtendAnUnconfirmedEntry(t *testing.T) {
+	registry, endpoint, secret, _, _, now := registryAt(t)
+	registry.Noted()
+	start := *now
+	for *now = start.Add(5 * time.Second); now.Sub(start) < MaxStaleness; *now = now.Add(5 * time.Second) {
+		if !registry.Applied(endpoint.Spec) {
+			t.Fatalf("an entry stopped being served %v after the change, before MaxStaleness", now.Sub(start))
+		}
+		registry.Noted()
+	}
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("churn kept an unconfirmed entry served past MaxStaleness")
+	}
+	for ; now.Sub(start) <= time.Minute; *now = now.Add(5 * time.Second) {
+		registry.Noted()
+		if registry.Applied(endpoint.Spec) {
+			t.Fatalf("an unconfirmed entry was served again %v after the change", now.Sub(start))
+		}
+	}
+	registry.mu.Lock()
+	next := registry.nextInvalid()
+	registry.mu.Unlock()
+	if next.After(*now) {
+		t.Fatalf("the entry's deadline is %v ahead, though it is past MaxStaleness from the first change", next.Sub(*now))
+	}
+	// A pass that began after the churn confirms it again.
+	if err := registry.ApplyWith(endpoint, secret, *now, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !registry.Applied(endpoint.Spec) {
+		t.Fatal("a pass did not confirm the entry")
+	}
+}
+
+// TestChangeAfterACheckIsStillMeasuredFromItsOwnEvent: a pass confirms the
+// changes before it began, not one reported after.
+func TestChangeAfterACheckIsStillMeasuredFromItsOwnEvent(t *testing.T) {
+	registry, endpoint, _, _, _, now := registryAt(t)
+	registry.Noted()
+	*now = now.Add(6 * time.Second)
+	registry.mu.Lock()
+	registry.entries[endpoint.Spec.Hostname].checked = *now
+	registry.mu.Unlock()
+	*now = now.Add(time.Second)
+	registry.Noted()
+	*now = now.Add(MaxStaleness - time.Second)
+	if !registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry stopped being served before MaxStaleness from the change its check did not cover")
+	}
+	*now = now.Add(time.Second)
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry was served past MaxStaleness from the change its check did not cover")
+	}
+}
+
+// TestDownEndpointWatchFailsClosedInTheRegistry: with every other proof
+// intact, a watch that is not established stops the entry being served.
+func TestDownEndpointWatchFailsClosedInTheRegistry(t *testing.T) {
+	registry, endpoint, _, live, _, _ := registryAt(t)
+	live.mu.Lock()
+	live.live = false
+	live.mu.Unlock()
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry was served on a watch that is down")
+	}
+	live.mu.Lock()
+	live.live = true
+	live.mu.Unlock()
+	if !registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry was not served once its watch was back in the same run")
+	}
+}
+
+// TestRestartedSecretWatchVoidsTheConfirmation: the Secret's watch is live
+// again but in a later run than the check that confirmed the entry.
+func TestRestartedSecretWatchVoidsTheConfirmation(t *testing.T) {
+	registry, endpoint, _, _, secrets, _ := registryAt(t)
+	secrets.mu.Lock()
+	secrets.gen++
+	secrets.mu.Unlock()
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry confirmed before its Secret's watch restarted was served")
+	}
+	secrets.mu.Lock()
+	secrets.live = false
+	secrets.mu.Unlock()
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry was served on a Secret watch that is down")
+	}
+}
+
+// switchCertificate serves an endpoint from one Secret, then points it at a
+// new revision in another that cannot be read yet: missing, or forbidden to
+// the provider. The old certificate stays served, and its Secret stays
+// watched, until the new Secret is readable. Then the endpoint switches and
+// the old Secret's watch is dropped.
+func switchCertificate(t *testing.T, forbidden bool) {
+	t.Helper()
+	endpoint, oldSecret := testEndpoint(t, "switch", time.Now().Add(time.Hour))
+	next, nextSecret := testEndpoint(t, "switch", time.Now().Add(2*time.Hour))
+	nextSecret.Name = "switch-next-tls"
+	next.Spec.CertificateRef.Name, next.Spec.Revision = nextSecret.Name, 2
+	var open atomic.Bool
+	var listedSpec atomic.Pointer[galacticv1alpha1.MASQUEEndpointSpec]
+	passes := make(chan struct{}, 1000)
+	denied := func(name string) bool { return forbidden && !open.Load() && name == nextSecret.Name }
+	controller, _ := runControllerWith(t, neverRetry, func(c *Controller) {
+		c.Client = interceptor.NewClient(c.Client.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList,
+				opts ...client.ListOption) error {
+				err := cl.List(ctx, list, opts...)
+				if endpoints, ok := list.(*galacticv1alpha1.MASQUEEndpointList); ok && err == nil &&
+					len(endpoints.Items) == 1 {
+					listedSpec.Store(&endpoints.Items[0].Spec)
+				}
+				return err
+			},
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Secret); ok && denied(key.Name) {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: secretsResource}, key.Name,
+						errors.New("not granted"))
+				}
+				if config, ok := obj.(*corev1.ConfigMap); ok && key.Name == FenceName(endpoint.Spec.Hostname) {
+					// The fence accepts whatever revision the pass listed, so
+					// the pass for a change reaches its Secret.
+					listed := listedSpec.Load()
+					if listed == nil {
+						return apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, key.Name)
+					}
+					fence, err := json.Marshal(Fence{Name: endpoint.Name, ObjectUID: string(endpoint.UID), Spec: *listed})
+					if err != nil {
+						return err
+					}
+					config.Namespace, config.Name = key.Namespace, key.Name
+					config.Data = map[string]string{fenceKey: string(fence)}
+					return nil
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+			Watch: func(ctx context.Context, cl client.WithWatch, list client.ObjectList,
+				opts ...client.ListOption) (watch.Interface, error) {
+				if _, ok := list.(*corev1.SecretList); ok {
+					var o client.ListOptions
+					o.ApplyOptions(opts)
+					if o.FieldSelector != nil && denied(strings.TrimPrefix(o.FieldSelector.String(), "metadata.name=")) {
+						return nil, apierrors.NewForbidden(schema.GroupResource{Resource: secretsResource}, nextSecret.Name,
+							errors.New("not granted"))
+					}
+				}
+				return cl.Watch(ctx, list, opts...)
+			}})
+	}, func() {
+		select {
+		case passes <- struct{}{}:
+		default:
+		}
+	}, endpoint, oldSecret)
+	eventually(t, "the endpoint to be served", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	// Let the passes for the first serving finish, so that none is left
+	// reading the endpoint as it changes.
+settled:
+	for {
+		select {
+		case <-passes:
+		case <-time.After(300 * time.Millisecond):
+			break settled
+		}
+	}
+	ctx := context.Background()
+	if forbidden {
+		if err := controller.Client.Create(ctx, nextSecret); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current galacticv1alpha1.MASQUEEndpoint
+		if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &current); err != nil {
+			return err
+		}
+		current.Spec = next.Spec
+		return controller.Client.Update(ctx, &current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The pass for the change falls back to the old certificate, which
+	// keeps its entry, so its Secret must keep its watch.
+	consistently(t, "the old certificate stopped being served before the new Secret was readable", func() bool {
+		current, ok := controller.Registry.Current(endpoint.Spec.Hostname)
+		return ok && current.CertificateRef.Name == oldSecret.Name && controller.secrets.SecretLive(oldSecret.Name) &&
+			controller.Registry.Applied(current)
+	})
+	if forbidden {
+		open.Store(true)
+		controller.Poke()
+	} else if err := controller.Client.Create(ctx, nextSecret); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the new certificate to be served once its Secret is readable",
+		func() bool { return controller.Registry.Applied(next.Spec) })
+	eventually(t, "the old Secret's watch to be dropped", func() bool {
+		return !slices.Contains(controller.secrets.names(), oldSecret.Name)
+	})
+	if !slices.Contains(controller.secrets.names(), nextSecret.Name) {
+		t.Fatal("the new Secret is not watched")
+	}
+}
+
+func TestOldCertificateStaysServedUntilTheNewSecretExists(t *testing.T) { switchCertificate(t, false) }
+
+func TestOldCertificateStaysServedWhileTheNewSecretIsForbidden(t *testing.T) {
+	switchCertificate(t, true)
 }

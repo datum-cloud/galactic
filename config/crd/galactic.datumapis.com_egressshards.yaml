@@ -123,6 +123,24 @@ spec:
               is therefore accepted and is unattributable, which is a fact about the
               allocation rather than something a schema can repair.
             properties:
+              disableDedicatedEgress:
+                description: |-
+                  DisableDedicatedEgress turns dedicated egress addresses off on this shard
+                  without a restart, and is the rollback path for the feature. While it is
+                  set the shard clears every dedicated entry it holds, withdraws the exit
+                  prefixes it advertises, and stops being a candidate for a workload that
+                  has an EgressExitRule: the node releases its placement to it and sends
+                  the workload from the shared address. The shard keeps serving shared
+                  egress.
+
+                  Open dedicated sessions are cut, not drained: the workload's flows change
+                  source address at once, so a peer resets them. Drain does not move a
+                  ruled workload. Clearing the field writes the entries and advertisements
+                  again.
+
+                  Reported by the DedicatedEgress condition and the
+                  galactic_nat_dedicated_egress_enabled metric.
+                type: boolean
               drain:
                 description: |-
                   Drain stops this shard from taking new tenants while it keeps serving
@@ -388,6 +406,18 @@ spec:
               a shard that has not converged; a value here with no counterpart in the spec
               is a shard still translating to an address nothing assigns any more.
             properties:
+              activeSince:
+                description: |-
+                  ActiveSince is when the shard last came up with nothing adopted from a
+                  previous process, as after a host reboot. A restart that keeps the datapath
+                  leaves it alone, since nothing moved off the shard. A host that reboots is
+                  held before workloads return to it, even though its Ready and Programmed
+                  conditions never changed. Readers take the later of this and those
+                  condition times. Absent on a shard that has not published it, which
+                  readers treat as no reboot. An older CRD prunes it, and the hold then
+                  does not apply.
+                format: date-time
+                type: string
               conditions:
                 description: |-
                   Conditions contains the standard conditions for this resource,
@@ -450,6 +480,24 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              drainHold:
+                description: |-
+                  DrainHold is how long this shard's configuration holds a draining
+                  shard's prefixes after DrainStartTime. Dedicated egress no longer reads
+                  it: a draining shard keeps its rules and their advertisement. A reader
+                  treats an absent or out of range value (outside one second to one hour)
+                  as unset.
+                type: string
+              drainStartTime:
+                description: |-
+                  DrainStartTime is when the shard's node first saw Spec.Drain set. It is
+                  set while Spec.Drain is true and cleared when it is not, so everything
+                  that reads the status measures the drain limit from the same instant,
+                  whenever it started watching. Readers compare it with their own clock,
+                  so it is accurate to the skew between the two clocks, seconds in
+                  practice.
+                format: date-time
+                type: string
               nat64Prefix:
                 description: |-
                   NAT64Prefix is the prefix this shard's datapath is programmed to

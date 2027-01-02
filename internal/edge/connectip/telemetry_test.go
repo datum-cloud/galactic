@@ -22,6 +22,31 @@ func requests(transport, outcome string) float64 {
 	return testutil.ToFloat64(requestsTotal.WithLabelValues(transport, outcome))
 }
 
+// atCaps returns how many requests were refused at each of the server's own
+// caps.
+func atCaps() map[string]float64 {
+	n := map[string]float64{}
+	for _, reason := range []string{capSessions, capAdmissions, capProbes} {
+		n[reason] = testutil.ToFloat64(capRefusals.WithLabelValues(reason))
+	}
+	return n
+}
+
+// wantCap fails unless, since before, one request was refused at the server's
+// cap reason and none at another. An empty reason wants none at all.
+func wantCap(t *testing.T, before map[string]float64, reason string) {
+	t.Helper()
+	for r, n := range atCaps() {
+		want := before[r]
+		if r == reason {
+			want++
+		}
+		if n != want {
+			t.Errorf("refusals at the server's cap %s: %v, want %v", r, n, want)
+		}
+	}
+}
+
 func ends(transport, cause string) float64 {
 	return testutil.ToFloat64(tunnelEnds.WithLabelValues(transport, cause))
 }
@@ -51,11 +76,15 @@ func TestTelemetryH3Lifecycle(t *testing.T) {
 	toClient0 := testutil.ToFloat64(packetsForwarded.WithLabelValues(transportH3, toClient))
 	bytes0 := testutil.ToFloat64(bytesForwarded.WithLabelValues(transportH3, toVPC))
 	tunnels0 := tunnelsOpen(transportH3)
+	open0 := testutil.ToFloat64(openConnections.WithLabelValues(transportH3))
 
 	cc := newClientConn(t, env.dialQUIC(t))
-	if got := testutil.ToFloat64(openConnections.WithLabelValues(transportH3)); got < 1 {
-		t.Errorf("open h3 connections = %v, want at least 1", got)
-	}
+	// The server counts a connection in ConnContext, after it accepts it, so
+	// the client can finish dialing before the gauge rises. Wait for a rise
+	// over the baseline: the gauge is shared with earlier tests.
+	eventually(t, "an open h3 connection to be counted", func() bool {
+		return testutil.ToFloat64(openConnections.WithLabelValues(transportH3)) >= open0+1
+	})
 	s := open(t, cc, env.newRequest(t, authHeaders(tokenAlice, vpcBlue)))
 	ping(t, s, 1, 200)
 

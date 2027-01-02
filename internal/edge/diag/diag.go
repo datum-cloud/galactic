@@ -197,6 +197,7 @@ type Metrics struct {
 	failures     *prometheus.CounterVec
 	gateClosures *prometheus.CounterVec
 	cleanup      prometheus.Counter
+	releaseStuck prometheus.Gauge
 }
 
 // NewMetrics creates the counters on the instrumentation library's registry.
@@ -209,6 +210,12 @@ func NewMetrics(role string) *Metrics {
 	cleanup := metrics.NewCounterVec(prometheus.CounterOpts{
 		Name:        "galactic_edge_foundation_cleanup_failures_total",
 		Help:        "Host state releases or gate sweeps that failed and are retried on the next pass.",
+		ConstLabels: labels,
+	}, nil)
+	stuck := metrics.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "galactic_edge_foundation_release_stuck_attachments",
+		Help: "Deleted attachments whose node has not reported Released within the release deadline. Each " +
+			"holds its address allocation and finalizer, and has the ReleaseStuck condition.",
 		ConstLabels: labels,
 	}, nil)
 	m := &Metrics{
@@ -227,7 +234,9 @@ func NewMetrics(role string) *Metrics {
 	m.failures.Reset()
 	m.gateClosures.Reset()
 	cleanup.Reset()
+	stuck.Reset()
 	m.cleanup = cleanup.WithLabelValues()
+	m.releaseStuck = stuck.WithLabelValues()
 	return m
 }
 
@@ -275,6 +284,15 @@ func (r *Recorder) CleanupFailed() {
 		return
 	}
 	r.Metrics.cleanup.Inc()
+}
+
+// ReleaseStuck sets the number of deleted attachments whose node has not
+// reported Released within the release deadline.
+func (r *Recorder) ReleaseStuck(n int) {
+	if r == nil || r.Metrics == nil {
+		return
+	}
+	r.Metrics.releaseStuck.Set(float64(n))
 }
 
 func (r *Recorder) event(obj runtime.Object, eventType string, stage Stage, reason, message string, c Correlation) {

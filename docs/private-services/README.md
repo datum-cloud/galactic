@@ -367,6 +367,35 @@ attachment are rejected together. Separate VPC attachments can reuse that tuple.
 The publisher owns access policy and, for `Single` endpoints, service health;
 Galactic enforces network access and forwards packets. It does not interpret DNS records or zones.
 
+## Fragmented datagrams
+
+A TCP or UDP datagram too large for one packet, such as a large EDNS answer,
+crosses a service route fragment by fragment, in both directions and on local
+and remote routes alike. The first fragment carries the ports and is authorized
+like an unfragmented packet. The node that authorizes it, the consumer's or
+producer's, records those ports under the datagram's fragment ID, addresses and
+protocol. Each later fragment takes the recorded ports and is authorized again
+on them, so revoking access stops the rest of a datagram already in flight. Its
+address is rewritten like the first fragment's, whose checksum update already
+covers the whole datagram. An atomic fragment, a whole datagram behind a
+Fragment header, is served as that datagram. A fragment of any other protocol,
+such as an ICMPv6 echo, takes the attachment's ordinary path, as the same packet
+unfragmented does.
+
+Limits:
+
+- A later fragment is dropped when it arrives before its first fragment, more
+  than 30 seconds after it, or after the node evicted the record, which holds
+  4,096 datagrams. The consumer's node counts it as
+  `galactic_usid_drops_total{reason="service_route_fragment"}`. The producer's
+  node finds no producer for it and counts the failed route lookup. Neither
+  sends an ICMP error.
+- A later fragment whose fragmentable part opens with an extension header is
+  treated like one with no record.
+- Interface traffic policy in `enforce` mode drops every fragment as
+  `parse_error` before it is forwarded (see the
+  [traffic policy design](../designs/interface-traffic-policy.md)).
+
 ## Node programming reports
 
 `ServiceRoutePolicy.status.nodes` reports whether each participating node

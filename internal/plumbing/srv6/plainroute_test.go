@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"sort"
 	"testing"
 
 	"github.com/containernetworking/plugins/pkg/ns"
@@ -374,6 +376,111 @@ func TestRemoveLegacyPlainRoute(t *testing.T) {
 		}
 		if len(left) != 1 {
 			return fmt.Errorf("underlay route %s removed, want it kept", underlay)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setGatewayMultipath points the main-table route to plainTestGateway at every
+// one of nextHops as a single multipath route, as an underlay with
+// equal-cost upstreams would.
+func setGatewayMultipath(nextHops ...string) error {
+	link, err := netlink.LinkByName(plainTestIface)
+	if err != nil {
+		return err
+	}
+	legs := make([]*netlink.NexthopInfo, 0, len(nextHops))
+	for _, nh := range nextHops {
+		legs = append(legs, &netlink.NexthopInfo{LinkIndex: link.Attrs().Index, Gw: net.ParseIP(nh)})
+	}
+	return netlink.RouteReplace(&netlink.Route{
+		Dst:       mustCIDR(plainTestGateway + "/128"),
+		MultiPath: legs,
+	})
+}
+
+// plainRouteNextHops returns the next-hop addresses of the single plain route
+// for prefix, whether it is written single-path or multipath.
+func plainRouteNextHops(prefix *net.IPNet) ([]string, error) {
+	r, err := onlyPlainRoute(prefix)
+	if err != nil {
+		return nil, err
+	}
+	if len(r.MultiPath) == 0 {
+		return []string{r.Gw.String()}, nil
+	}
+	hops := make([]string, 0, len(r.MultiPath))
+	for _, nh := range r.MultiPath {
+		hops = append(hops, nh.Gw.String())
+	}
+	sort.Strings(hops)
+	return hops, nil
+}
+
+// TestPlainRouteReplace_FollowsUnderlayMultipath is the kernel regression test
+// for a plain route installing only one leg of an ECMP route to its gateway,
+// and for it following the underlay as legs come and go.
+func TestPlainRouteReplace_FollowsUnderlayMultipath(t *testing.T) {
+	nsObj := plainTestNetNS(t)
+	prefix := mustCIDR(plainTestPrefix)
+	gw := net.ParseIP(plainTestGateway)
+
+	err := nsObj.Do(func(_ ns.NetNS) error {
+		if err := setGatewayMultipath(plainTestNextHop, plainTestAltHop); err != nil {
+			return fmt.Errorf("install multipath gateway route: %w", err)
+		}
+		if _, err := PlainRouteReplace(prefix, gw); err != nil {
+			return fmt.Errorf("PlainRouteReplace: %w", err)
+		}
+		hops, err := plainRouteNextHops(prefix)
+		if err != nil {
+			return err
+		}
+		if want := []string{plainTestNextHop, plainTestAltHop}; !slices.Equal(hops, want) {
+			return fmt.Errorf("next hops = %v with a two-path underlay, want %v", hops, want)
+		}
+		changed, err := PlainRouteReplace(prefix, gw)
+		if err != nil {
+			return fmt.Errorf("repeat PlainRouteReplace: %w", err)
+		}
+		if changed {
+			return errors.New("repeat PlainRouteReplace changed = true with nothing moved, want false")
+		}
+
+		if err := setGatewayRoute(plainTestAltHop); err != nil {
+			return fmt.Errorf("withdraw one leg: %w", err)
+		}
+		if changed, err = PlainRouteReplace(prefix, gw); err != nil || !changed {
+			return fmt.Errorf("PlainRouteReplace after a leg withdrew = %t, %w, want true, nil", changed, err)
+		}
+		if hops, err = plainRouteNextHops(prefix); err != nil {
+			return err
+		}
+		if want := []string{plainTestAltHop}; !slices.Equal(hops, want) {
+			return fmt.Errorf("next hops = %v after a leg withdrew, want %v", hops, want)
+		}
+
+		if err := setGatewayMultipath(plainTestNextHop, plainTestAltHop); err != nil {
+			return fmt.Errorf("restore second leg: %w", err)
+		}
+		if changed, err = PlainRouteReplace(prefix, gw); err != nil || !changed {
+			return fmt.Errorf("PlainRouteReplace after a leg returned = %t, %w, want true, nil", changed, err)
+		}
+		if hops, err = plainRouteNextHops(prefix); err != nil {
+			return err
+		}
+		if want := []string{plainTestNextHop, plainTestAltHop}; !slices.Equal(hops, want) {
+			return fmt.Errorf("next hops = %v after a leg returned, want %v", hops, want)
+		}
+
+		if err := PlainRouteDel(prefix); err != nil {
+			return fmt.Errorf("PlainRouteDel: %w", err)
+		}
+		if routes, err := plainRoutesFor(prefix); err != nil || len(routes) != 0 {
+			return fmt.Errorf("plain routes after delete = %v, %w, want none", routes, err)
 		}
 		return nil
 	})
