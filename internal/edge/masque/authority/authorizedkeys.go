@@ -155,9 +155,10 @@ func KeyGrantID(publicKey, vpcUID, cell, endpoint string) string {
 // resource for the same key, endpoint and VPC then takes it over under a new
 // revision. It
 // checks that the named VPC exists, that each of the key's routes lies
-// inside the VPC's networks or is the /128 of one of ResolverAddresses, and
-// that its assigned ranges lie inside the VPC's networks; nothing ties the
-// VPC to the resource's writer. Client must read without a cache.
+// inside the VPC's networks, is the /128 of one of ResolverAddresses or is the
+// VPC's own prefix from NetworkPool, and that its assigned ranges lie inside
+// the VPC's networks; nothing ties the VPC to the resource's writer. Client
+// must read without a cache.
 type AuthorizedKeyController struct {
 	Client    client.Client
 	Namespace string
@@ -172,8 +173,12 @@ type AuthorizedKeyController struct {
 	// be one of them as a /128, and nothing wider. The operator sets them;
 	// a key's writer cannot.
 	ResolverAddresses []netip.Addr
-	Now               func() time.Time
-	Log               *slog.Logger
+	// NetworkPool is the pool the platform allocates each network's /48 from.
+	// A key's route may then be the whole /48 around its VPC's networks; see
+	// networkRoute. The zero Prefix admits no such route.
+	NetworkPool netip.Prefix
+	Now         func() time.Time
+	Log         *slog.Logger
 	// waitOnDeletingPolicies makes policy refuse to reuse or update a
 	// TrafficPolicy it must hold rules in that is being deleted, with
 	// errPolicyDeleting, so nothing names a policy about to go. Only the
@@ -916,12 +921,12 @@ func (c *AuthorizedKeyController) dropPolicies(ctx context.Context, r *Record) {
 	}
 }
 
-// inVPC checks that routes lie inside networks or are resolver addresses,
-// and returns the ranges key's writer assigned, which must lie inside
-// networks.
+// inVPC checks that routes lie inside networks, are resolver addresses or are
+// the network's own prefix, and returns the ranges key's writer assigned, which
+// must lie inside networks.
 func (c *AuthorizedKeyController) inVPC(key *galacticv1alpha1.MASQUEAuthorizedKey, routes []netip.Prefix,
 	networks []cloudv1alpha1.Network) (*Assignment, error) {
-	if err := routesInNetworks(routes, networks, c.ResolverAddresses); err != nil {
+	if err := routesInNetworks(routes, networks, c.ResolverAddresses, c.NetworkPool); err != nil {
 		return nil, err
 	}
 	assigned, err := parseAssignment(key, networks)
@@ -957,14 +962,16 @@ func parseAssignment(key *galacticv1alpha1.MASQUEAuthorizedKey, networks []cloud
 	return a, nil
 }
 
-// routesInNetworks returns an error naming every one of routes that neither
-// lies inside one of networks nor is the /128 of one of resolvers. A route
-// outside the VPC would let the key's writer advertise and admit
-// destinations of another VPC.
-func routesInNetworks(routes []netip.Prefix, networks []cloudv1alpha1.Network, resolvers []netip.Addr) error {
+// routesInNetworks returns an error naming every one of routes that isn't
+// inside one of networks, the /128 of one of resolvers or the network's own
+// prefix from pool. A route outside the VPC would let the key's writer
+// advertise and admit destinations of another VPC.
+func routesInNetworks(routes []netip.Prefix, networks []cloudv1alpha1.Network, resolvers []netip.Addr,
+	pool netip.Prefix) error {
 	var outside []string
 	for _, p := range routes {
-		if !inNetworks(networks, p) && (p.Bits() != 128 || !slices.Contains(resolvers, p.Addr())) {
+		if !inNetworks(networks, p) && (p.Bits() != 128 || !slices.Contains(resolvers, p.Addr())) &&
+			!networkRoute(p, networks, pool) {
 			outside = append(outside, p.String())
 		}
 	}
@@ -973,6 +980,56 @@ func routesInNetworks(routes []netip.Prefix, networks []cloudv1alpha1.Network, r
 	}
 	return fmt.Errorf("routes %s are outside the VPC's networks and the resolver addresses",
 		strings.Join(outside, ", "))
+}
+
+// What the platform allocates from the network pool: one prefix of networkBits
+// for each network, and inside it one of locationBits for each location the
+// network reaches.
+const (
+	networkBits  = 48
+	locationBits = 64
+)
+
+// networkRoute reports whether p is the prefix pool holds for the whole network
+// of a VPC with networks. A network spans locations while its VPC in a cell
+// holds only that location's prefix, so a key that reaches the other locations
+// carries the network's. p must be exactly the networkBits prefix around the
+// VPC's networks, and each IPv6 network of the VPC a location's prefix inside it.
+//
+// This doesn't prove who holds p. It relies on the platform giving no two
+// networks addresses in one networkBits prefix, which an operator states by
+// setting the pool, and on the VPC holding the prefix its network was given.
+func networkRoute(p netip.Prefix, networks []cloudv1alpha1.Network, pool netip.Prefix) bool {
+	if p.Bits() != networkBits || !pool.Contains(p.Addr()) {
+		return false
+	}
+	found := false
+	for _, n := range networks {
+		np, err := netip.ParsePrefix(string(n))
+		if err == nil && np.Addr().Is4() {
+			continue
+		}
+		if err != nil || np != np.Masked() || np.Bits() != locationBits || !p.Contains(np.Addr()) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// ParseNetworkPool parses the pool the platform allocates networks from: a
+// masked global unicast IPv6 prefix no longer than a network's. An empty in is
+// the zero Prefix.
+func ParseNetworkPool(in string) (netip.Prefix, error) {
+	if in == "" {
+		return netip.Prefix{}, nil
+	}
+	p, err := netip.ParsePrefix(in)
+	if err != nil || !p.Addr().Is6() || !p.Addr().IsGlobalUnicast() || p != p.Masked() || p.Bits() > networkBits {
+		return netip.Prefix{}, fmt.Errorf("network pool %q is not a masked global unicast IPv6 prefix of /%d or shorter",
+			in, networkBits)
+	}
+	return p, nil
 }
 
 // ParseResolverAddresses parses the platform's private DNS resolver

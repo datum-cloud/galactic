@@ -45,6 +45,61 @@ func TestMetricsServer(t *testing.T) {
 	}
 }
 
+// TestNetworkPoolOption checks where the network pool comes from: the
+// environment, unless the flag is given, which an empty value turns off.
+func TestNetworkPoolOption(t *testing.T) {
+	const pool, other = "3fff::/20", "2001:db8::/32"
+	for name, tc := range map[string]struct {
+		env  string
+		args []string
+		want string
+	}{
+		"neither":                 {},
+		"the environment":         {env: pool, want: pool},
+		"the flag":                {args: []string{"--network-pool=" + pool}, want: pool},
+		"the flag before the env": {env: other, args: []string{"--network-pool=" + pool}, want: pool},
+		"the env turned off":      {env: pool, args: []string{"--network-pool="}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("MASQUE_AUTHORITY_NETWORK_POOL", tc.env)
+			namespace := testNamespace
+			cmd := newServeCommand(&namespace)
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := cmd.Flags().GetString("network-pool"); err != nil || got != tc.want {
+				t.Fatalf("network pool %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestServeRefusesBadNetworkPool checks that a pool no network can come from
+// stops the authority at its start, naming both places it can be set.
+func TestServeRefusesBadNetworkPool(t *testing.T) {
+	const bad = "3fff::/64"
+	for name, tc := range map[string]struct {
+		env  string
+		args []string
+	}{
+		"the environment": {env: bad},
+		"the flag":        {args: []string{"--network-pool=" + bad}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("MASQUE_AUTHORITY_NETWORK_POOL", tc.env)
+			namespace := testNamespace
+			cmd := newServeCommand(&namespace)
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs(append([]string{"--provider=p", "--cell=" + testCell,
+				"--provider-service-account=" + testNamespace + "/p"}, tc.args...))
+			err := cmd.ExecuteContext(t.Context())
+			if err == nil || !strings.Contains(err.Error(), "--network-pool or MASQUE_AUTHORITY_NETWORK_POOL") {
+				t.Fatalf("serve = %v, want an error naming the option", err)
+			}
+		})
+	}
+}
+
 const (
 	testCell      = "cell-1"
 	testNamespace = "masque-system"
